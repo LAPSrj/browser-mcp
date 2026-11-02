@@ -33,6 +33,14 @@ npx playwright install chromium   # or `playwright install` for all three
 bun run build
 ```
 
+On Linux with glibc, the build also copies a small native addon to
+`dist/trim.node`. The server uses it to give freed memory back to the OS
+after 15 seconds without tool calls. A server that captured large pages
+otherwise stays about 100 MB bigger until it exits. x64 uses the prebuilt
+file in `native/prebuilt/`, and other CPUs compile `native/trim.c` when gcc
+is installed. On other systems, or without gcc, the step is skipped and the
+server works the same.
+
 ## Use as an MCP server
 
 Add to your MCP client configuration (e.g. Claude Desktop's

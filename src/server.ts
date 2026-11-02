@@ -15,6 +15,7 @@ import { resolveModes, stripUse, type UseParam } from "./utils/resolve-modes.js"
 import { actionSchema, actionsDesc, useSchemaField, browserStackFields, resultPathField } from "./utils/schemas.js";
 import { applyResultPath } from "./utils/result-file.js";
 import { compactErrorMessage } from "./utils/errors.js";
+import { trimMemoryWhenIdle } from "./utils/memory-trim.js";
 import { allPrimitives } from "./core/primitives.js";
 import { sessionManager } from "./core/sessions.js";
 import { describePrompt, RESPOND_HINT, type PromptTracker } from "./core/prompts.js";
@@ -268,7 +269,7 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
         if ("error" in n) {
           return { content: [{ type: "text" as const, text: `Error: ${n.error}` }], isError: true };
         }
-        return runWatchingPrompts(name, n.params, () => run(n.params as any));
+        return runWatchingPrompts(name, n.params, () => run(n.params as any)).finally(trimMemoryWhenIdle);
       }) as any,
     );
   };

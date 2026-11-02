@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import os from "node:os";
-import { chromium, firefox, webkit, type Browser, type BrowserType, type BrowserServer, type BrowserContext, type Page } from "playwright";
+import type { Browser, BrowserType, BrowserServer, BrowserContext, Page } from "playwright";
+import { playwright } from "./playwright.js";
 import { connectBrowserStack, type BrowserStackCaps } from "./browserstack.js";
 import { Semaphore } from "./semaphore.js";
 import { isWsl } from "./wsl.js";
@@ -203,12 +204,6 @@ async function killServerSafely(server: BrowserServer): Promise<void> {
   }
 }
 
-const browserTypes: Record<BrowserName, BrowserType> = {
-  chromium,
-  firefox,
-  webkit,
-};
-
 // 0 = unlimited (no concurrency limit)
 const MAX_BROWSERS = Math.max(0, parseIntEnv("BROWSER_MCP_MAX_BROWSERS", 3));
 const semaphore = new Semaphore(MAX_BROWSERS);
@@ -392,11 +387,10 @@ export interface BrowserSession {
 }
 
 export function getBrowserType(name: BrowserName): BrowserType {
-  const bt = browserTypes[name];
-  if (!bt) {
+  if (name !== "chromium" && name !== "firefox" && name !== "webkit") {
     throw new Error(`Unknown browser: ${name}. Use chromium, firefox, or webkit.`);
   }
-  return bt;
+  return playwright()[name];
 }
 
 interface LaunchResult {

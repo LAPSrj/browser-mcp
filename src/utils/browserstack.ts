@@ -1,4 +1,5 @@
-import { chromium, type Browser } from "playwright";
+import type { Browser } from "playwright";
+import { playwright } from "./playwright.js";
 import { createRequire } from "node:module";
 import { browserStackLocalTunnel } from "./browserstack-local.js";
 
@@ -134,7 +135,7 @@ export async function connectBrowserStack(caps: BrowserStackCaps): Promise<Brows
 
   let browser: Browser;
   try {
-    browser = await chromium.connect(wsEndpoint, connectTimeout ? { timeout: connectTimeout } : undefined);
+    browser = await playwright().chromium.connect(wsEndpoint, connectTimeout ? { timeout: connectTimeout } : undefined);
   } catch (err) {
     if (localAcquired) await browserStackLocalTunnel.release().catch(() => {});
     throw err;

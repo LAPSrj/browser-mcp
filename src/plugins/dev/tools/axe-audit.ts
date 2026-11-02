@@ -1,5 +1,5 @@
 import type { Page } from "playwright";
-import { AxeBuilder } from "@axe-core/playwright";
+import type { AxeBuilder } from "@axe-core/playwright";
 import type { AnyAction } from "../../../utils/actions.js";
 import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
 import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
@@ -92,6 +92,7 @@ export async function axeAuditTool(params: AxeAuditParams) {
       assertionsMsg = formatAssertions(assertions);
     }
 
+    const { AxeBuilder } = await import("@axe-core/playwright");
     let axe = new AxeBuilder({ page });
     if (include && include.length > 0) axe = axe.include(include);
     if (exclude && exclude.length > 0) axe = axe.exclude(exclude);

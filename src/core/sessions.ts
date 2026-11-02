@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs/promises";
-import { chromium, type Browser, type BrowserContext, type BrowserServer, type Dialog, type Page } from "playwright";
+import type { Browser, BrowserContext, BrowserServer, Dialog, Page } from "playwright";
+import { playwright } from "../utils/playwright.js";
+import { trimMemoryWhenIdle } from "../utils/memory-trim.js";
 import { getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
 import { connectBrowserStack } from "../utils/browserstack.js";
 import { forceKillProfile, otherProcessSessionCount, setBrowserWindows, spawnAttachCdpRelay, type AttachCdpHandle, type WindowResult } from "../utils/cdp-relay.js";
@@ -537,7 +539,7 @@ class SessionManager {
 
       if (explicitEndpoint) {
         // user-managed browser: connect to the URL they gave us, no auto-launch
-        browser = await chromium.connectOverCDP(explicitEndpoint);
+        browser = await playwright().chromium.connectOverCDP(explicitEndpoint);
       } else {
         // config-driven auto-launch
         const isWslOrWin = isWsl() || process.platform === "win32";
@@ -556,7 +558,7 @@ class SessionManager {
           userDataDirOverride: opts.user_data_dir,
           restorePreviousTabs: opts.restore_previous_tabs === true,
         });
-        browser = await chromium.connectOverCDP(attachCdp.endpoint);
+        browser = await playwright().chromium.connectOverCDP(attachCdp.endpoint);
       }
       try {
         await downloads.useBrowserDownloadSettings(browser);
@@ -1628,6 +1630,7 @@ class SessionManager {
         try { await s.server.close(); } catch { /* ignore */ }
       }
     }
+    trimMemoryWhenIdle();
 
     return {
       session_id: s.id,

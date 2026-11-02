@@ -8,7 +8,7 @@
     "browser-mcp": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/build-native.mjs",
     "start": "node dist/index.js",
     "dev": "tsc --watch",
     "test": "node tests/run.mjs"
