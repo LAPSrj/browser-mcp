@@ -259,7 +259,10 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
           "Not usable with source \"post_content\"; use block_name, block_path, or block_index there",
         ),
         block_path: z.array(z.number()).optional().describe("Nested block path"),
-        block_name: z.string().optional().describe("Default: detected from the editor"),
+        block_name: z.string().optional().describe(
+          "Without client_id, block_path or block_index: the first block with this name, depth-first (template parts included). " +
+          "Default: detected from the editor",
+        ),
         frontend_selector: z.string().optional().describe("CSS selector for the block on the frontend"),
         save_before_frontend: z.boolean().optional().describe("Publish and save first (default true)"),
         source: z.enum(["auto", "template", "post_content"]).optional().describe(

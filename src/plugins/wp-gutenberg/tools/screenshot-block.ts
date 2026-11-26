@@ -6,8 +6,7 @@ import { navigateToEditor, getEditorFrame, checkEditorError, editorReturn } from
 import {
   getBlocks,
   selectBlock,
-  getBlockClientIdByIndex,
-  getBlockClientIdByPath,
+  resolveEditorBlock,
   getBlockFrontendHints,
   savePost,
   editPostStatus,
@@ -86,27 +85,12 @@ export function createScreenshotBlockHandler(
           };
         }
 
-        targetClientId = client_id;
-        if (!targetClientId && block_path) {
-          targetClientId = await getBlockClientIdByPath(resolved.page, block_path) ?? undefined;
+        const target = await resolveEditorBlock(resolved.page, { client_id, block_path, block_index });
+        if ("error" in target) {
+          return { content: [{ type: "text", text: target.error }], isError: true };
         }
-        if (!targetClientId) {
-          const idx = block_index ?? 0;
-          targetClientId = await getBlockClientIdByIndex(resolved.page, idx) ?? undefined;
-        }
-
-        if (!targetClientId) {
-          const target = client_id ?? (block_path && `path ${JSON.stringify(block_path)}`)
-            ?? `index ${block_index ?? 0}`;
-          return {
-            content: [{
-              type: "text",
-              text: `Block not found at ${target}. ` +
-                `The editor may have no blocks or the target is out of range.`,
-            }],
-            isError: true,
-          };
-        }
+        targetClientId = target.clientId;
+        blockName = target.name;
 
         if (hide_editor_chrome) {
           await hideEditorChrome(resolved.page);
@@ -145,8 +129,6 @@ export function createScreenshotBlockHandler(
         });
 
         const blocks = await getBlocks(resolved.page);
-        const blockInfo = blocks.find((b) => b.clientId === targetClientId);
-        blockName = blockInfo?.name ?? null;
 
         frontendUrl = await resolved.page.evaluate(() => {
           const wp = (window as any).wp;
@@ -172,25 +154,12 @@ export function createScreenshotBlockHandler(
         // clientId and the frontend URL).
         if (!targetClientId) {
           await navigateToEditor(resolved.page, post_id, site, sites);
-          targetClientId = client_id;
-          if (!targetClientId && block_path) {
-            targetClientId = await getBlockClientIdByPath(resolved.page, block_path) ?? undefined;
+          const target = await resolveEditorBlock(resolved.page, { client_id, block_path, block_index });
+          if ("error" in target) {
+            return { content: [{ type: "text", text: target.error }], isError: true };
           }
-          if (!targetClientId) {
-            const idx = block_index ?? 0;
-            targetClientId = await getBlockClientIdByIndex(resolved.page, idx) ?? undefined;
-          }
-          if (!targetClientId) {
-            return {
-              content: [{
-                type: "text",
-                text: `Block not found when resolving frontend target.`,
-              }],
-              isError: true,
-            };
-          }
-          const blocks = await getBlocks(resolved.page);
-          blockName = blocks.find((b) => b.clientId === targetClientId)?.name ?? null;
+          targetClientId = target.clientId;
+          blockName = target.name;
 
           if (save_before_frontend) {
             await editPostStatus(resolved.page, "publish");

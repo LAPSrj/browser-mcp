@@ -10,8 +10,7 @@ import {
   type EditorBlockLocator,
 } from "../utils/editor.js";
 import {
-  getBlockClientIdByIndex,
-  getBlockClientIdByPath,
+  resolveEditorBlock,
   getBlockFrontendHints,
   savePost,
   editPostStatus,
@@ -207,24 +206,11 @@ export function createBlockHtmlHandler(
       } else {
         // template path — canonical behavior. Resolve via core/block-editor's
         // outer store, identical to the pre-`source` plugin.
-        let targetClientId = client_id;
-        if (!targetClientId && block_path) {
-          targetClientId = await getBlockClientIdByPath(resolved.page, block_path) ?? undefined;
+        const target = await resolveEditorBlock(resolved.page, { client_id, block_path, block_index, block_name });
+        if ("error" in target) {
+          return { content: [{ type: "text", text: target.error }], isError: true };
         }
-        if (!targetClientId) {
-          const idx = block_index ?? 0;
-          targetClientId = await getBlockClientIdByIndex(resolved.page, idx) ?? undefined;
-        }
-
-        if (!targetClientId) {
-          return {
-            content: [{
-              type: "text",
-              text: `Block not found. Provide client_id, block_path, or block_index pointing at an existing block.`,
-            }],
-            isError: true,
-          };
-        }
+        const targetClientId = target.clientId;
 
         const settleError = await settle({ clientId: targetClientId });
         if (settleError) return settleError;

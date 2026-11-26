@@ -8,8 +8,7 @@ import { resolveToolSite } from "../utils/site.js";
 import { navigateToEditor, checkEditorError, editorReturn } from "../utils/editor.js";
 import {
   getBlocks,
-  getBlockClientIdByIndex,
-  getBlockClientIdByPath,
+  resolveEditorBlock,
   getBlockFrontendHints,
   savePost,
   editPostStatus,
@@ -105,34 +104,25 @@ export function createCompareBlockHandler(
         };
       }
 
-      // Resolve target block clientId. Anchor lookup reads block attributes.
-      let targetClientId = client_id;
-      if (!targetClientId && block_anchor) {
-        const blocks = await getBlocks(resolved.page, true);
-        targetClientId = findByAnchor(blocks, block_anchor) ?? undefined;
+      let anchorClientId: string | undefined;
+      if (!client_id && block_anchor) {
+        anchorClientId = findByAnchor(await getBlocks(resolved.page, true), block_anchor) ?? undefined;
+        if (!anchorClientId) {
+          return {
+            content: [{ type: "text", text: `Block not found in the editor tree: no block with anchor "${block_anchor}".` }],
+            isError: true,
+          };
+        }
       }
-      if (!targetClientId && block_path) {
-        targetClientId = await getBlockClientIdByPath(resolved.page, block_path) ?? undefined;
+      const target = await resolveEditorBlock(resolved.page, {
+        client_id: client_id ?? anchorClientId,
+        block_path,
+        block_index,
+      });
+      if ("error" in target) {
+        return { content: [{ type: "text", text: target.error }], isError: true };
       }
-      if (!targetClientId) {
-        const idx = block_index ?? 0;
-        targetClientId = await getBlockClientIdByIndex(resolved.page, idx) ?? undefined;
-      }
-      if (!targetClientId) {
-        return {
-          content: [{ type: "text", text: `Block not found. Provide client_id, block_anchor, block_path, or block_index.` }],
-          isError: true,
-        };
-      }
-
-      const blocks = await getBlocks(resolved.page);
-      const blockName = blocks.find((b) => b.clientId === targetClientId)?.name ?? null;
-      if (!blockName) {
-        return {
-          content: [{ type: "text", text: `Could not resolve block name for clientId ${targetClientId}.` }],
-          isError: true,
-        };
-      }
+      const { clientId: targetClientId, name: blockName } = target;
 
       const frontendHints = await getBlockFrontendHints(resolved.page, blockName, targetClientId);
 

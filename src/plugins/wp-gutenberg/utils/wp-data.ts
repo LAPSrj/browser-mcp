@@ -275,6 +275,75 @@ export async function getBlockClientIdByPath(
 }
 
 /**
+ * Get the clientId of the first block named `name` in depth-first order,
+ * including the inner blocks of template parts and core/post-content.
+ * Template parts fetch their blocks after the editor reports ready, so this
+ * waits up to `timeoutMs` for the name to appear. Returns null on timeout.
+ */
+export async function getBlockClientIdByName(
+  page: Page,
+  name: string,
+  timeoutMs = 10000,
+): Promise<string | null> {
+  try {
+    const handle = await page.waitForFunction(
+      (target) => {
+        const be = (window as any).wp.data.select("core/block-editor");
+        const walk = (root: string | undefined): string | null => {
+          for (const cid of be.getBlockOrder(root) as string[]) {
+            if (be.getBlockName(cid) === target) return cid;
+            const hit = walk(cid);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(undefined);
+      },
+      name,
+      { timeout: timeoutMs },
+    );
+    return (await handle.jsonValue()) as string;
+  } catch (e) {
+    if ((e as Error).name !== "TimeoutError") throw e;
+    return null;
+  }
+}
+
+/**
+ * Resolve the target block in the editor tree: client_id, else block_path,
+ * else block_name when no block_index is given, else block_index (default 0).
+ * A locator that matches nothing is an error, never a fallback to block 0.
+ */
+export async function resolveEditorBlock(
+  page: Page,
+  by: { client_id?: string; block_path?: number[]; block_index?: number; block_name?: string },
+): Promise<{ clientId: string; name: string } | { error: string }> {
+  let clientId: string | null;
+  let target: string;
+  if (by.client_id) {
+    clientId = by.client_id;
+    target = `client_id ${by.client_id}`;
+  } else if (by.block_path) {
+    clientId = await getBlockClientIdByPath(page, by.block_path);
+    target = `block_path [${by.block_path.join(", ")}]`;
+  } else if (by.block_index === undefined && by.block_name) {
+    clientId = await getBlockClientIdByName(page, by.block_name);
+    target = `block_name "${by.block_name}" (waited 10 s for template parts to load)`;
+  } else {
+    clientId = await getBlockClientIdByIndex(page, by.block_index ?? 0);
+    target = `top-level block_index ${by.block_index ?? 0}`;
+  }
+  const name = clientId
+    ? await page.evaluate(
+      (cid) => (window as any).wp.data.select("core/block-editor").getBlockName(cid) as string | null,
+      clientId,
+    )
+    : null;
+  if (!clientId || !name) return { error: `Block not found in the editor tree: no block at ${target}.` };
+  return { clientId, name };
+}
+
+/**
  * Remove a block from the editor.
  */
 export async function removeBlock(
