@@ -22,6 +22,9 @@ import type { Page } from "playwright";
  *     decoration stripped: aria-label="Block: …", draggable="true",
  *     tabindex="0", and the bare "wp-block" class — but only on the
  *     wrapper, so user content keeps its own draggable/aria-label/tabindex.
+ *     A wrapper whose block the store disables also loses tabindex="-1",
+ *     inert="true" and is-editing-disabled.
+ *   - Attributes are sorted by name on every element.
  *   - Generated ids are left alone here. The editor wrapper's
  *     id="block-{clientId}" and whatever id the theme generates on the
  *     frontend have different values by design; reconcileGeneratedIds()
@@ -31,7 +34,7 @@ import type { Page } from "playwright";
  *     data-rich-text-placeholder) and editor-state classes (is-selected,
  *     is-hovered, …, block-editor-* prefix) are stripped everywhere.
  *   - Semantic no-ops are dropped: target="_self" on <a> (HTML default),
- *     empty aria-label / rel / class / style. target="_blank" without
+ *     empty aria-label / rel / class / style, a trailing ";" in style. target="_blank" without
  *     rel="noopener noreferrer" is intentionally NOT normalized — that's
  *     a real behavior diff and should surface.
  *
@@ -170,6 +173,14 @@ export async function normalizeBlockHtmlOnPage(
     const isWrapperElement = (el: Element): boolean =>
       el.hasAttribute("data-block");
 
+    // Only on the editor page; the frontend has no data-block wrappers.
+    const blockEditor = (window as any).wp?.data?.select?.("core/block-editor");
+    const isStoreDisabled = (el: Element): boolean => {
+      const cid = el.getAttribute("data-block");
+      return !!cid && typeof blockEditor?.getBlockEditingMode === "function" &&
+        blockEditor.getBlockEditingMode(cid) === "disabled";
+    };
+
     const stripStyleDeclarations = (
       el: Element,
       patterns: RegExp[],
@@ -272,6 +283,14 @@ export async function normalizeBlockHtmlOnPage(
         // Bare "wp-block" class is wrapper-only editor decoration; the
         // frontend keeps wp-block-{slug} but not bare wp-block.
         stripClasses(el, (c) => c === "wp-block");
+        // A block the store disables (e.g. template parts in a post editor)
+        // gets these from useBlockProps. Stale markers on a block the store
+        // doesn't disable stay, because they mean the read came too early.
+        if (isStoreDisabled(el)) {
+          if (el.getAttribute("tabindex") === "-1") el.removeAttribute("tabindex");
+          if (el.getAttribute("inert") === "true") el.removeAttribute("inert");
+          stripClasses(el, (c) => c === "is-editing-disabled");
+        }
       }
 
       // 3b. Semantic-no-op attributes some block authors emit always vs.
@@ -285,6 +304,8 @@ export async function normalizeBlockHtmlOnPage(
       if (el.tagName === "A" && el.getAttribute("target") === "_self") {
         el.removeAttribute("target");
       }
+      const style = el.getAttribute("style");
+      if (style !== null) el.setAttribute("style", style.trim().replace(/\s*;\s*$/, ""));
       for (const emptyAttr of ["aria-label", "rel", "class", "style"]) {
         if (el.getAttribute(emptyAttr) === "") el.removeAttribute(emptyAttr);
       }
@@ -408,6 +429,15 @@ export async function normalizeBlockHtmlOnPage(
       }
     };
     cleanupCarcasses(root);
+
+    // Editor and frontend emit the same attributes in different orders.
+    // Moving the Attr nodes keeps names setAttribute rejects (e.g. "@click").
+    for (const el of [root, ...Array.from(root.querySelectorAll("*"))]) {
+      const attrs = Array.from(el.attributes)
+        .sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+      for (const a of attrs) el.removeAttributeNode(a);
+      for (const a of attrs) el.setAttributeNode(a);
+    }
 
     return root.outerHTML;
   }, {
