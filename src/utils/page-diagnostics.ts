@@ -31,6 +31,8 @@ const CHROMIUM_ERROR_HINTS: Record<string, string> = {
     "The server reset the HTTP/2 connection before sending a response. Some CDN bot protection does this to headless browsers; compare with curl from this machine.",
   ERR_CONNECTION_RESET:
     "The server reset the connection before sending a response.",
+  ERR_ACCESS_DENIED:
+    "The browser refused to load this URL. browser-mcp blocks file:// URLs outside BROWSER_MCP_FILE_ROOT when that setting is on; otherwise the file isn't readable.",
 };
 
 function errorCodeIn(text: string | null | undefined): string | undefined {
@@ -80,6 +82,12 @@ export async function diagnosePageErrors(
         ? `Page is about:blank — navigation failed: ${gotoError.split("\n")[0]}`
         : "Page is about:blank — navigation may have failed silently.",
     };
+  }
+
+  // A navigation that fails before it commits leaves the previous page in place.
+  const gotoErrorCode = errorCodeIn(gotoError);
+  if (gotoErrorCode && gotoErrorCode !== "ERR_ABORTED") {
+    return { type: "browser-error", message: messageFor(gotoErrorCode), errorCode: gotoErrorCode };
   }
 
   if (httpStatus !== null && httpStatus >= 500) {

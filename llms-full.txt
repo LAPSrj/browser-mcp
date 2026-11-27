@@ -702,6 +702,7 @@ Quick symptom lookup:
 | Session gets killed at exactly the `wall_ttl_ms` value you passed (e.g. 1h cut on a long support chat); felt like a "cap" but you set it yourself | [wall_ttl_ms misread as a cap](#wall-ttl-misread) |
 | attach_cdp download shows in the browser as a GUID name (`f862ec60-…`) with "Couldn't download - Download error"; empty `C:\tmp\playwright-artifacts-*` folders appear | [Download fails with a GUID filename](#download-guid-failure) |
 | A visible modal, consent banner, widget, or "Verify you are human" checkbox can't be clicked; the click error says an `<iframe>` intercepts pointer events; the snapshot shows an iframe with nothing inside | [Control inside an iframe](#control-inside-iframe) |
+| `navigate`, `open_session`, or a one-shot tool fails on a `file://` URL with `ERR_ACCESS_DENIED`; an iframe or script on a local page loads nothing; Firefox refuses every `file://`, `jar:` or `view-source:` URL | [File URL refused by BROWSER_MCP_FILE_ROOT](#file-root-refused) |
 
 ### Control inside an iframe {#control-inside-iframe}
 
@@ -819,6 +820,17 @@ There is **NO server-side cap on `wall_ttl_ms` for non-recording sessions**. Sou
 1. Update every browser-mcp server that attaches to that profile.
 2. Open a new session on the profile (`open_session({ attach_cdp: true, user_data_dir })`); it switches the setting back.
 3. In your own scripts, send `Browser.setDownloadBehavior({ behavior: "default", eventsEnabled: true })` on a `browser.newBrowserCDPSession()` after connecting.
+
+### File URL refused by BROWSER_MCP_FILE_ROOT {#file-root-refused}
+
+**Symptom:** a `file://` URL fails with `net::ERR_ACCESS_DENIED`, whether you passed it to `navigate`, `open_session`, `open_tab` or a one-shot tool's `url` / `referenceUrl`. On a local page that does load, an iframe or a script that points at another local file gets an empty frame or an error page. In Firefox, every `file://`, `jar:` and `view-source:` URL fails, including files in the project.
+
+**Cause:** the server runs with `BROWSER_MCP_FILE_ROOT`, which keeps the browser out of files beyond one folder (usually the project). In Chromium and WebKit, a `file://` request outside that folder fails before the file is read, however it was reached: a tool call, an iframe, a popup, a download, or a script setting `location.href`. Symlinks count as the folder they point to. Firefox can't be checked per folder, because a local page it opens can load other local files without browser-mcp seeing the request. So in Firefox browser-mcp only opens `http(s):`, `data:`, `blob:` and `about:blank`, and Firefox itself already refuses `file://` URLs that web pages ask for. Without `BROWSER_MCP_FILE_ROOT`, `ERR_ACCESS_DENIED` on a `file://` URL means the browser can't read the file.
+
+**Fix:**
+1. Put the file you need inside the project folder (a design export, a fixture) and open it from there.
+2. For a local HTML file in Firefox, serve the project folder from a local http server and open the `http://` URL. Pages served that way can't load `file://` URLs either.
+3. Don't try to reach the file another way (a different path form, a symlink, a script). The folder is the project's boundary, and every route to a file outside it is refused. If the project needs the file, ask the person you work for to move it into the project.
 
 ### Content vs translation misclassification {#content-vs-translation}
 

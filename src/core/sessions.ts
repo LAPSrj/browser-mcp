@@ -15,6 +15,7 @@ import {
   resolveBrowserProduct,
 } from "../utils/browser-products.js";
 import { isWsl, winToWslPath } from "../utils/wsl.js";
+import { blockFileUrlsOutsideRoot } from "../utils/file-root.js";
 import { setHumanBehavior } from "../utils/human.js";
 import { parseIntEnv } from "../config.js";
 import { DownloadTracker } from "./downloads.js";
@@ -717,6 +718,18 @@ class SessionManager {
         locale: opts.locale,
       });
       await warmUpFirstFrame(page, browserName);
+    }
+    if (!opts.useBrowserStack) {
+      try {
+        await blockFileUrlsOutsideRoot(context, browserName);
+      } catch (e) {
+        // attach_cdp is Chromium-only and gets a route; only a browser we launched can end up here.
+        if (server) {
+          await browser.close().catch(() => {});
+          await server.close().catch(() => {});
+        }
+        throw e;
+      }
     }
 
     downloads.watchPage(page);
@@ -1607,6 +1620,9 @@ class SessionManager {
       // user started it, so close the tabs this session opened. When they're
       // the only tabs left, the browser is about to be killed (last session
       // out), and closing every tab could close the user's browser window.
+      // The connection stays open, so drop the file-root route, which also
+      // turns the HTTP cache back on in the profile's tabs.
+      await s.context.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
       const owned = [...s.ownedPages].filter((p) => !p.isClosed());
       if (owned.length > 0 && s.context.pages().some((p) => !s.ownedPages.has(p))) {
         for (const p of owned) {

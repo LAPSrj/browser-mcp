@@ -14,6 +14,7 @@ import { resolveLocator, pointerActionFailingFastWhenCovered } from "../utils/lo
 import { locate, locateWhenPresent, frameNote } from "../utils/frames.js";
 import { LONG_TEXT, drag, pressKeys, scrollIntoView, scrollPage, selectOption, setChecked, typeText } from "../utils/input.js";
 import { diagnosePageErrors } from "../utils/page-diagnostics.js";
+import { fileRoot } from "../utils/file-root.js";
 import {
   checkName,
   createWatch,
@@ -1414,11 +1415,15 @@ export const downloadPrimitives: Record<string, PrimitiveDef> = {
 
 /** BROWSER_MCP_* settings a watcher started from another shell needs to open the same browser. */
 function browserMcpEnv(): Record<string, string> {
-  return Object.fromEntries(
+  const env = Object.fromEntries(
     Object.entries(process.env).filter(
       (e): e is [string, string] => e[0].startsWith("BROWSER_MCP_") && e[0] !== "BROWSER_MCP_WATCH_DIR" && e[1] !== undefined,
     ),
   );
+  // A relative root would resolve against the other shell's folder.
+  const root = fileRoot();
+  if (root) env.BROWSER_MCP_FILE_ROOT = root;
+  return env;
 }
 
 export const watchPrimitives: Record<string, PrimitiveDef> = {

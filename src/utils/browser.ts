@@ -5,6 +5,7 @@ import { playwright } from "./playwright.js";
 import { connectBrowserStack, type BrowserStackCaps } from "./browserstack.js";
 import { Semaphore } from "./semaphore.js";
 import { isWsl } from "./wsl.js";
+import { blockFileUrlsOutsideRoot } from "./file-root.js";
 import { parseIntEnv } from "../config.js";
 import type { SessionHook } from "../plugins/types.js";
 
@@ -514,6 +515,7 @@ export async function launchSession(options: LaunchOptions): Promise<BrowserSess
     }
 
     const context = await browser.newContext(contextOptions);
+    if (!useBrowserStack) await blockFileUrlsOutsideRoot(context, browserName);
     // Real BrowserStack devices boot slowly — the first navigation can take
     // far longer than a local browser, so give the context a generous default.
     context.setDefaultTimeout(browserStackDevice ? 120000 : 30000);
