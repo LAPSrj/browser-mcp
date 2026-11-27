@@ -99,6 +99,7 @@ export function winToWslPath(winPath: string): string {
   return execFileSync("/usr/bin/wslpath", ["-u", winPath], {
     encoding: "utf8",
     timeout: 2000,
+    stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 }
 
