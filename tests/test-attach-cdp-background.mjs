@@ -236,8 +236,10 @@ try {
   check(s4.fgIsOurs, "browser has focus after show", JSON.stringify(s4));
   // document.hasFocus() is true on every page under Playwright, so read the
   // screen: the active tab is solid blue, the main tab white.
+  // Display color management shifts screen pixels slightly (0,0,255 reads as 14,18,252).
   const px = screenPixelAtWindowCenter(tag);
-  check(px === "0,0,255", "show puts the session's active tab in front (screen shows its color)", px);
+  const near = (a, b) => a.split(",").every((v, i) => Math.abs(Number(v) - Number(b.split(",")[i])) <= 32);
+  check(near(px, "0,0,255"), "show puts the session's active tab in front (screen shows its color)", px);
   await screenshotsWork(page, 2, "shown");
   if (first) await sessionManager.switchTab(id, first);
   const hidden = await sessionManager.setWindow(id, "hide");
