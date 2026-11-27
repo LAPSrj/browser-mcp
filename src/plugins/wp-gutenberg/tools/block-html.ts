@@ -88,6 +88,20 @@ export function createBlockHtmlHandler(
     const rendererTracker = trackBlockRendererRequests(resolved.page);
     const editor = editorReturn(resolved.page, !!session_id);
 
+    // A block_name next to a position must name the block at that position;
+    // otherwise the frontend search would look for a different block.
+    const nameMismatch = (found: string): ToolResponse | null =>
+      block_name && block_name !== found
+        ? {
+          content: [{
+            type: "text",
+            text: `block_name "${block_name}" doesn't match the block at the given position, which is "${found}". ` +
+              `Pass only block_name to find the first block with that name, or drop it to use the block at that position.`,
+          }],
+          isError: true,
+        }
+        : null;
+
     // The editor first paints server-rendered blocks without their markup
     // and template-locked post content in a disabled state, then re-renders
     // both; reading before that makes two calls return different HTML.
@@ -172,6 +186,8 @@ export function createBlockHtmlHandler(
             isError: true,
           };
         }
+        const mismatch = nameMismatch(target.name);
+        if (mismatch) return mismatch;
 
         const anchor = (target.attributes.anchor as string | undefined) ?? null;
         const settleError = await settle({ name: target.name, sameNameIndex: target.sameNameIndex, anchor });
@@ -210,6 +226,8 @@ export function createBlockHtmlHandler(
         if ("error" in target) {
           return { content: [{ type: "text", text: target.error }], isError: true };
         }
+        const mismatch = nameMismatch(target.name);
+        if (mismatch) return mismatch;
         const targetClientId = target.clientId;
 
         const settleError = await settle({ clientId: targetClientId });
@@ -281,7 +299,7 @@ export function createBlockHtmlHandler(
       // Read wrapper ids + anchors now: the normalized HTML no longer has
       // data-block, and wp.data isn't available on the frontend.
       const editorBlockIds = await collectEditorBlockIds(resolved.page, editorRawHtml);
-      const blockName = block_name || resolvedBlockName;
+      const blockName = resolvedBlockName;
 
       // Gather frontend hints before navigating away. In post_content mode we
       // already have customClassName + editorDomClasses from the parsed block
