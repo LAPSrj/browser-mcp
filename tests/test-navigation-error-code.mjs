@@ -14,7 +14,8 @@ const fail = (m) => { console.error("[t] FAIL", m); process.exit(1); };
 const ok = (m) => console.log("[t] PASS —", m);
 
 const server = http.createServer();
-server.on("connection", (socket) => socket.destroy());
+// A plain destroy() closes with FIN, which Chromium reports as ERR_EMPTY_RESPONSE when its request was already sent.
+server.on("connection", (socket) => socket.resetAndDestroy());
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/`;
 
