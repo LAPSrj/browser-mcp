@@ -37,7 +37,7 @@ mkdirSync(path.join(tmp, "theme-sibling"));
 writeFileSync(path.join(tmp, "theme-sibling", "x.txt"), "SIBLING");
 
 process.env.BROWSER_MCP_FILE_ROOT = root;
-const { isFileUrlInside, fileRoot, blockFileUrlsOutsideRoot } = await import("../dist/utils/file-root.js");
+const { isFileUrlInside, fileRoot } = await import("../dist/utils/file-root.js");
 const { allPrimitives } = await import("../dist/core/primitives.js");
 const { sessionManager } = await import("../dist/core/sessions.js");
 const { launchSession, closeSession } = await import("../dist/utils/browser.js");
@@ -233,9 +233,6 @@ try {
   } finally {
     await closeSession(s);
   }
-  let hookErr = "";
-  await blockFileUrlsOutsideRoot({}, "firefox").catch((e) => { hookErr = e.message; });
-  check(/no BrowserContext\._checkUrlAllowed/.test(hookErr), "Firefox fails safe when Playwright lacks the URL check", hookErr || "no error");
 
   const cdpBrowser = isWindowsOrWsl() ? detectInstalledChromium() : null;
   if (!cdpBrowser || !isWsl() || !process.env.WSL_DISTRO_NAME) {

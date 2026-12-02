@@ -11,10 +11,12 @@
 // 2. One-shot evaluate_script at a phone viewport: without has_touch the touch
 //    queries don't match; with it they all match and a (pointer: coarse) rule
 //    sets the element size. Chromium, Firefox and WebKit.
-// 3. open_session with has_touch: the session's page matches the touch queries.
+// 3. open_session with has_touch: the session's page matches the touch queries,
+//    also after a full-page screenshot of a page taller than the viewport.
 // 4. pause_session / resume_session keeps has_touch.
 // 5. has_touch with attach_cdp is an error (it reuses an existing context).
 // Launches Playwright browsers.
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -38,6 +40,12 @@ const PAGE =
   encodeURIComponent(
     "<style>#t{display:block;width:20px;height:20px}" +
       "@media (pointer: coarse){#t{width:44px;height:44px}}</style><a id=t href=#>x</a>",
+  );
+const TALL_PAGE =
+  "data:text/html," +
+  encodeURIComponent(
+    "<style>#t{display:block;width:20px;height:20px}" +
+      "@media (pointer: coarse){#t{width:44px;height:44px}}</style><a id=t href=#>x</a><div style=height:3000px></div>",
   );
 const PROBE = `const q = (s) => matchMedia(s).matches;
 const r = document.getElementById("t").getBoundingClientRect();
@@ -96,6 +104,16 @@ try {
   const sid = JSON.parse(text(open)).session_id;
   const s = await client.callTool({ name: "evaluate_script", arguments: { session_id: sid, script: PROBE } });
   check(touchOn(evalJson(s)), "session page matches the touch queries", text(s));
+  // A capture past the viewport turned Chromium's touch emulation off for the
+  // rest of the page's life before Playwright 1.64.
+  await client.callTool({ name: "navigate", arguments: { session_id: sid, url: TALL_PAGE } });
+  const shot = await client.callTool({
+    name: "screenshot",
+    arguments: { session_id: sid, full_page: true, output_path: path.join(os.tmpdir(), `has-touch-${process.pid}.png`) },
+  });
+  check(!shot.isError, "full-page screenshot of a page taller than the viewport", text(shot));
+  const afterShot = await client.callTool({ name: "evaluate_script", arguments: { session_id: sid, script: PROBE } });
+  check(touchOn(evalJson(afterShot)), "session page still matches the touch queries after the screenshot", text(afterShot));
 
   // -------------------------------------------------------------------------
   console.log("4. pause / resume");

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BrowserContext } from "playwright";
+import type { BrowserContext, Page } from "playwright";
 import { isWsl, toLocalPath, winToWslPath } from "./wsl.js";
 
 let cached: { root: string | null } | undefined;
@@ -68,9 +68,9 @@ function isWebUrl(url: string): boolean {
  * Chromium and WebKit: a route checks every file: request against the root.
  * Firefox never passes file: requests to routes, but it already refuses
  * file: URLs that pages ask for (scripts, frames, links, redirects), so only
- * browser-mcp's own navigations can open one. Playwright checks every
- * goto() with the context's private _checkUrlAllowed, which here refuses
- * anything but web URLs, so Firefox never opens a file: page at all.
+ * browser-mcp's own navigations can open one. page.goto() calls its main
+ * frame's goto(), which here refuses anything but web URLs, so Firefox never
+ * opens a file: page at all.
  */
 export async function blockFileUrlsOutsideRoot(context: BrowserContext, browserName: string): Promise<void> {
   const root = fileRoot();
@@ -81,20 +81,18 @@ export async function blockFileUrlsOutsideRoot(context: BrowserContext, browserN
     );
     return;
   }
-  const ctx = context as BrowserContext & { _checkUrlAllowed?: (url: string) => void };
-  const playwrightCheck = ctx._checkUrlAllowed;
-  if (typeof playwrightCheck !== "function") {
-    throw new Error(
-      "This Playwright version has no BrowserContext._checkUrlAllowed, so browser-mcp can't stop Firefox from " +
-        "opening file:// URLs while BROWSER_MCP_FILE_ROOT is set. Use chromium or webkit.",
-    );
-  }
-  ctx._checkUrlAllowed = (url: string) => {
-    if (!isWebUrl(url)) {
-      throw new Error(
-        `net::ERR_ACCESS_DENIED at ${url}: while BROWSER_MCP_FILE_ROOT is set, Firefox only opens http(s), data:, blob: and about:blank URLs.`,
-      );
-    }
-    playwrightCheck.call(ctx, url);
+  const guard = (page: Page) => {
+    const frame = page.mainFrame();
+    const goto = frame.goto.bind(frame);
+    frame.goto = (url, options) => {
+      if (!isWebUrl(url)) {
+        return Promise.reject(new Error(
+          `net::ERR_ACCESS_DENIED at ${url}: while BROWSER_MCP_FILE_ROOT is set, Firefox only opens http(s), data:, blob: and about:blank URLs.`,
+        ));
+      }
+      return goto(url, options);
+    };
   };
+  context.pages().forEach(guard);
+  context.on("page", guard);
 }

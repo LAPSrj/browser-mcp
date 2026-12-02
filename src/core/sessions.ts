@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import type { Browser, BrowserContext, BrowserServer, Dialog, Page } from "playwright";
 import { playwright } from "../utils/playwright.js";
 import { trimMemoryWhenIdle } from "../utils/memory-trim.js";
-import { getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
+import { getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, visibleLanguageArgs, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
 import { connectBrowserStack } from "../utils/browserstack.js";
 import { forceKillProfile, otherProcessSessionCount, setBrowserWindows, spawnAttachCdpRelay, type AttachCdpHandle, type WindowResult } from "../utils/cdp-relay.js";
 import { readSidecar, setSessionTabs, takeDeadTabs } from "../utils/browser-sidecar.js";
@@ -584,7 +584,12 @@ class SessionManager {
       const bt = getBrowserType(browserName);
       const headless = opts.headless ?? true;
       const gpu = gpuLaunchOverrides(browserName);
-      server = await bt.launchServer({ headless, args: gpu.args, env: gpu.env, firefoxUserPrefs: gpu.firefoxUserPrefs });
+      server = await bt.launchServer({
+        headless,
+        args: [...gpu.args, ...visibleLanguageArgs(browserName, headless)],
+        env: gpu.env,
+        firefoxUserPrefs: gpu.firefoxUserPrefs,
+      });
       browser = await bt.connect(server.wsEndpoint());
     }
 

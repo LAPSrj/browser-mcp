@@ -72,15 +72,34 @@ function visibleBrands(fullVersion: string): { brands: BrandVersion[]; fullVersi
   };
 }
 
-/** The Accept-Language header Chromium builds from a language list: each region language followed by its base language, then q-values from 0.9 down. */
-function acceptLanguageHeader(languages: readonly string[]): string {
+/** Each region language followed by its base language, as Chromium expands a language list. */
+function expandLanguages(languages: readonly string[]): string[] {
   const expanded: string[] = [];
   for (const lang of languages) {
     if (!expanded.includes(lang)) expanded.push(lang);
     const base = lang.split("-")[0];
     if (base !== lang && !languages.includes(base) && !expanded.includes(base)) expanded.push(base);
   }
-  return expanded.map((l, i) => (i === 0 ? l : `${l};q=${Math.max(1, 10 - i) / 10}`)).join(",");
+  return expanded;
+}
+
+/** The Accept-Language header Chromium builds from a language list: the expanded list with q-values from 0.9 down. */
+function acceptLanguageHeader(languages: readonly string[]): string {
+  return expandLanguages(languages).map((l, i) => (i === 0 ? l : `${l};q=${Math.max(1, 10 - i) / 10}`)).join(",");
+}
+
+/**
+ * Launch args for a local headless Chromium so navigator.languages, in pages
+ * and workers, matches a visible window. A visible Chromium 156 reports the
+ * expanded list (["en-US", "en"]) where the headless shell reports only the
+ * system locale. Visible Chromium uses its own list per locale (German adds
+ * en-US and en), so this matches it only where that list is the expansion,
+ * as for en-US.
+ */
+export function visibleLanguageArgs(browserName: BrowserName, headless: boolean): string[] {
+  if (browserName !== "chromium" || !headless || !realisticUaEnabled() || process.platform !== "linux") return [];
+  const locale = new Intl.DateTimeFormat().resolvedOptions().locale;
+  return [`--accept-lang=${expandLanguages([locale]).join(",")}`];
 }
 
 const visiblePages = new WeakMap<Page, Promise<void>>();
@@ -426,7 +445,13 @@ async function launchBrowserWithRetry(
 
       const bt = getBrowserType(browserName);
       const gpu = gpuLaunchOverrides(browserName);
-      server = await bt.launchServer({ headless: true, timeout: LAUNCH_TIMEOUT, args: gpu.args, env: gpu.env, firefoxUserPrefs: gpu.firefoxUserPrefs });
+      server = await bt.launchServer({
+        headless: true,
+        timeout: LAUNCH_TIMEOUT,
+        args: [...gpu.args, ...visibleLanguageArgs(browserName, true)],
+        env: gpu.env,
+        firefoxUserPrefs: gpu.firefoxUserPrefs,
+      });
       const browser = await bt.connect(server.wsEndpoint());
       return { server, browser };
     } catch (error) {
