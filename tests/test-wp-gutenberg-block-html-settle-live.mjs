@@ -8,14 +8,13 @@
  *   2. A post-content block on a template-locked page: no capture has the
  *      first-paint disabled markers (is-editing-disabled, inert).
  *
- * Defaults target the acme-site test pages (573 PostsCarousel, 335 ScrollingText)
- * on http://site.localhost; override with the env vars below. Read-only:
- * save_before_frontend is false, so nothing is saved.
+ * Read-only: save_before_frontend is false, so nothing is saved. SSR_MARKER
+ * is a string in the server-rendered markup; RUNS defaults to 4.
  *
- *   WP_URL=http://site.localhost WP_USER=admin WP_PASS=admin \
+ *   WP_URL=http://example.localhost WP_USER=admin WP_PASS=admin \
+ *   SSR_POST_ID=10 SSR_BLOCK=acme/posts-carousel SSR_MARKER=swiper-parent \
+ *   LOCKED_POST_ID=12 LOCKED_BLOCK=acme/scrolling-text \
  *     node tests/test-wp-gutenberg-block-html-settle-live.mjs
- *
- * Env: SSR_POST_ID, SSR_BLOCK, SSR_MARKER, LOCKED_POST_ID, LOCKED_BLOCK, RUNS.
  */
 
 import path from "node:path";
@@ -25,8 +24,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
-import { requireWp } from "./_helpers.mjs";
+import { requireWp, skip } from "./_helpers.mjs";
 const wpUrl = await requireWp();
+const missing = ["WP_USER", "WP_PASS", "SSR_POST_ID", "SSR_BLOCK", "SSR_MARKER", "LOCKED_POST_ID", "LOCKED_BLOCK"]
+  .filter((v) => !process.env[v]);
+if (missing.length > 0) skip(`set ${missing.join(", ")} (see the header of this file).`);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(__dirname, "..", "dist/index.js");
@@ -36,14 +38,14 @@ const RUNS = Number(process.env.RUNS ?? 4);
 const cases = [
   {
     label: "server-rendered block",
-    postId: process.env.SSR_POST_ID ?? "573",
-    block: process.env.SSR_BLOCK ?? "acme/posts-carousel",
-    mustInclude: process.env.SSR_MARKER ?? "swiper-parent",
+    postId: process.env.SSR_POST_ID,
+    block: process.env.SSR_BLOCK,
+    mustInclude: process.env.SSR_MARKER,
   },
   {
     label: "template-locked post-content block",
-    postId: process.env.LOCKED_POST_ID ?? "335",
-    block: process.env.LOCKED_BLOCK ?? "acme/scrolling-text",
+    postId: process.env.LOCKED_POST_ID,
+    block: process.env.LOCKED_BLOCK,
     mustInclude: null,
   },
 ];
@@ -59,8 +61,8 @@ const env = {
   ...process.env,
   BROWSER_MCP_PLUGINS: "wp,wp-gutenberg",
   WP_URL: wpUrl,
-  WP_USERNAME: process.env.WP_USER ?? process.env.WP_USERNAME ?? "admin",
-  WP_PASSWORD: process.env.WP_PASS ?? process.env.WP_PASSWORD ?? "admin",
+  WP_USERNAME: process.env.WP_USER,
+  WP_PASSWORD: process.env.WP_PASS,
 };
 delete env.WP_SITES;
 

@@ -2,8 +2,8 @@
 /**
  * Live integration test for the #10 FSE canvas-root-insertion fix.
  *
- * Drives a real Chromium against example.localhost (a block theme that edits
- * pages in WP 6.5+ `template-locked` rendering mode) and exercises the
+ * Drives a real Chromium against a block-theme site (one that edits pages in
+ * WP 6.5+ `template-locked` rendering mode) and exercises the
  * COMPILED helpers from dist/ that the insert_block / check_block / clear_blocks
  * tools now use:
  *
@@ -14,12 +14,11 @@
  *   - clearBlocks              → empties only the body, template intact
  *
  * NOTHING is saved — every mutation dies with the throwaway page, so the demo
- * page is left untouched. Run against a live example:
+ * page is left untouched. POST_ID is a page on that site that renders
+ * template-locked:
  *
- *   WP_URL=http://example.localhost WP_USER=admin WP_PASS=admin \
- *     node test-wp-gutenberg-check-block-fse.mjs
- *
- * Defaults target example page 471 (Video Gallery) which renders template-locked.
+ *   WP_URL=http://example.localhost WP_USER=admin WP_PASS=admin POST_ID=12 \
+ *     node tests/test-wp-gutenberg-check-block-fse.mjs
  */
 
 import path from "node:path";
@@ -27,16 +26,17 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 // --- portability guard (auto-applied) ---
-import { requireWp } from "./_helpers.mjs";
-await requireWp();
+import { requireWp, skip } from "./_helpers.mjs";
+const WP_URL = await requireWp();
+const missing = ["WP_USER", "WP_PASS", "POST_ID"].filter((v) => !process.env[v]);
+if (missing.length > 0) skip(`set ${missing.join(", ")} (see the header of this file).`);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
 
-const WP_URL = process.env.WP_URL || "http://example.localhost";
-const WP_USER = process.env.WP_USER || "admin";
-const WP_PASS = process.env.WP_PASS || "admin";
-const POST_ID = parseInt(process.env.POST_ID || "471", 10);
+const WP_USER = process.env.WP_USER;
+const WP_PASS = process.env.WP_PASS;
+const POST_ID = parseInt(process.env.POST_ID, 10);
 
 const {
   getPostContentClientId,

@@ -9,24 +9,24 @@
  *   3. The session page is the editor again, still "post-only".
  *   4. evaluate_script reads the canvas iframe's body right away.
  *
- * Defaults to the acme-site template-locked page 335 on http://site.localhost.
- * Nothing is saved.
+ * POST_ID is a template-locked page and BLOCK a block on it. Nothing is saved.
  *
- *   WP_URL=http://site.localhost WP_USER=admin WP_PASS=admin \
+ *   WP_URL=http://example.localhost WP_USER=admin WP_PASS=admin \
+ *   POST_ID=12 BLOCK=acme/scrolling-text \
  *     node tests/test-wp-gutenberg-return-to-editor-live.mjs
- *
- * Env: POST_ID, BLOCK.
  */
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { requireWp } from "./_helpers.mjs";
+import { requireWp, skip } from "./_helpers.mjs";
 
 const wpUrl = await requireWp();
+const missing = ["WP_USER", "WP_PASS", "POST_ID", "BLOCK"].filter((v) => !process.env[v]);
+if (missing.length > 0) skip(`set ${missing.join(", ")} (see the header of this file).`);
 process.env.WP_URL = wpUrl;
-process.env.WP_USERNAME = process.env.WP_USER ?? process.env.WP_USERNAME ?? "admin";
-process.env.WP_PASSWORD = process.env.WP_PASS ?? process.env.WP_PASSWORD ?? "admin";
+process.env.WP_USERNAME = process.env.WP_USER;
+process.env.WP_PASSWORD = process.env.WP_PASS;
 delete process.env.WP_SITES;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,8 +43,8 @@ const plugins = [
   (await load("plugins/dev/index.js")).default,
 ];
 
-const POST_ID = Number(process.env.POST_ID ?? 335);
-const BLOCK = process.env.BLOCK ?? "acme/scrolling-text";
+const POST_ID = Number(process.env.POST_ID);
+const BLOCK = process.env.BLOCK;
 
 let failures = 0;
 function check(cond, label, detail) {

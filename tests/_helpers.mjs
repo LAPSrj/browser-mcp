@@ -35,7 +35,7 @@ const {
 } = await import(pathToFileURL(path.join(distRoot, "utils/browser-products.js")).href);
 const { isWsl } = await import(pathToFileURL(path.join(distRoot, "utils/wsl.js")).href);
 
-function skip(reason) {
+export function skip(reason) {
   console.log(`SKIP: ${reason}`);
   process.exit(0);
 }
