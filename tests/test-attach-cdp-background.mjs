@@ -31,7 +31,7 @@ function check(cond, name, detail) {
 // One PowerShell round-trip: the tagged browser's visible top-level windows
 // (iconic, extended style, layered alpha), the foreground window, and whether
 // it belongs to the tagged browser.
-function windowState(tag) {
+function windowState(tag, describe = []) {
   const ps = String.raw`
 Add-Type @"
 using System;
@@ -47,7 +47,16 @@ public static class BmT {
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
   [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
   [DllImport("user32.dll")] static extern bool GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
-  public static string Run(int[] ids) {
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  // Class and process of a window, so a focus failure says which windows were involved.
+  static string Describe(IntPtr h) {
+    if (!IsWindow(h)) return "closed";
+    var c = new System.Text.StringBuilder(64); GetClassName(h, c, 64);
+    uint p; GetWindowThreadProcessId(h, out p);
+    string name = "?"; try { name = System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch {}
+    return c + "/" + name;
+  }
+  public static string Run(int[] ids, long[] describe) {
     var set = new HashSet<uint>(); foreach (var i in ids) set.Add((uint)i);
     var parts = new List<string>();
     EnumWindows((h, l) => {
@@ -62,12 +71,16 @@ public static class BmT {
       return true;
     }, IntPtr.Zero);
     var fgw = GetForegroundWindow(); uint fg; GetWindowThreadProcessId(fgw, out fg);
-    return "{\"procs\":" + ids.Length + ",\"fg\":" + (long)fgw + ",\"fgIsOurs\":" + (set.Contains(fg) ? "true" : "false") + ",\"windows\":[" + string.Join(",", parts) + "]}";
+    var described = new List<string>();
+    foreach (var d in describe) described.Add("\"" + d + "\":\"" + Describe((IntPtr)d) + "\"");
+    described.Add("\"" + (long)fgw + "\":\"" + Describe(fgw) + "\"");
+    return "{\"procs\":" + ids.Length + ",\"fg\":" + (long)fgw + ",\"fgIsOurs\":" + (set.Contains(fg) ? "true" : "false") +
+      ",\"windows\":[" + string.Join(",", parts) + "],\"described\":{" + string.Join(",", described) + "}}";
   }
 }
 "@
 $ids = [int[]]@(Get-CimInstance Win32_Process -Filter "Name='${BROWSER_PROC}'" | Where-Object { $_.CommandLine -like '*${tag}*' } | ForEach-Object { [int]$_.ProcessId })
-[BmT]::Run($ids)
+[BmT]::Run($ids, [long[]]@(${describe.join(",")}))
 `;
   const out = execFileSync(
     windowsSystemBinary("WindowsPowerShell/v1.0/powershell.exe"),
@@ -244,9 +257,17 @@ try {
   if (first) await sessionManager.switchTab(id, first);
   const hidden = await sessionManager.setWindow(id, "hide");
   check(hidden.focused === false, "hide reports the browser doesn't have focus", JSON.stringify(hidden));
-  const s5 = windowState(tag);
+  const s5 = windowState(tag, [before.fg]);
   checkHidden(s5, "after hide");
-  check(s5.fg === before.fg, "focus is back on the window that had it before show", `before ${before.fg}, after ${s5.fg}`);
+  // A window that closed while the browser was shown can't get focus back;
+  // hide then focuses the next window below the browser instead.
+  if (s5.described[before.fg] === "closed") {
+    check(!s5.fgIsOurs, "the window that had focus before show closed, so focus went to another window",
+      `after ${s5.fg} (${s5.described[s5.fg]})`);
+  } else {
+    check(s5.fg === before.fg, "focus is back on the window that had it before show",
+      `before ${before.fg} (${before.described[before.fg]}), after ${s5.fg} (${s5.described[s5.fg]})`);
+  }
   await screenshotsWork(page, 2, "hidden again");
 
   console.log("\n=== second session attached through the endpoint URL ===");

@@ -5,7 +5,8 @@
 // 1. A click sends 8+ whole-pixel mousemoves before the press, holds the
 //    button 50-150 ms, and fires one click inside the element. click_count 2
 //    fires dblclick, hover doesn't press, a covered element still fails fast,
-//    and an evaluate_script "click" action takes the same path.
+//    and an evaluate_script "click" action takes the same path. hold_ms
+//    holds for that long give or take 500 ms, a different time each click.
 // 2. type_text clicks into the field, clears it with select-all + Backspace,
 //    and types key by key with Shift held for capitals; clear:false adds at
 //    the end; long text is pasted (Ctrl+V keys and a paste event); a date is
@@ -16,8 +17,11 @@
 //    disabled option, presses Enter, and the change event is trusted.
 // 4. Clicking an element out of view scrolls with the wheel first; scroll
 //    by y uses the wheel and reports the distance moved.
-// 5. drag presses, moves along a path and releases over the target.
+// 5. drag presses, shifts a pixel or two around the press point, moves along
+//    a path, settles around the release point and releases over the target.
 // 6. A regular session defaults to off: Playwright's one mousemove and fill().
+//    hold_ms holds for exactly that long, even past the 5 s covered-element
+//    give-up, and clicks once.
 // 7. On Windows/WSL with a Chromium-family browser, attach_cdp defaults to on,
 //    and a long paste doesn't bring in the OS clipboard.
 import path from "node:path";
@@ -135,6 +139,16 @@ try {
   const act = clickShape(await evalValue(sid, EVENTS));
   check(act.moves.length >= 8 && act.clicks.length === 1, "evaluate_script click action moves like a person", { moves: act.moves.length, clicks: act.clicks.length });
 
+  const holds = [];
+  for (let i = 0; i < 4; i++) {
+    const r = await call("click", { session_id: sid, selector: "#btn", hold_ms: 1000 });
+    const s = clickShape(await evalValue(sid, EVENTS));
+    check(!r.isError && s.clicks.length === 1, `hold_ms click ${i + 1} succeeds with one click`, first(r));
+    holds.push(s.held);
+  }
+  check(holds.every((h) => h !== null && h >= 450 && h <= 1550), "hold_ms 1000 holds 500-1500 ms", holds.map(Math.round));
+  check(Math.max(...holds) - Math.min(...holds) > 30, "each hold_ms click holds a different time", holds.map(Math.round));
+
   console.log("2. typing");
   await call("type_text", { session_id: sid, selector: "#name", text: "Hi There!" });
   let ev = await evalValue(sid, EVENTS);
@@ -223,6 +237,10 @@ try {
   const up = ev.findIndex((e) => e.t === "mouseup");
   check(down >= 0 && ev[down].id === "src" && up > down && ev[up].id === "dst" && ev.slice(down, up).filter((e) => e.t === "mousemove").length >= 8,
     "drag presses on src, moves along a path, releases on dst", ev.filter((e) => e.t !== "mousemove").map((e) => `${e.t}:${e.id}`));
+  const during = ev.slice(down + 1, up).filter((e) => e.t === "mousemove");
+  const near = (e, p) => Math.abs(e.x - p.x) <= 2 && Math.abs(e.y - p.y) <= 2;
+  check(during.length >= 4 && during.slice(0, 2).every((e) => near(e, ev[down])), "it shifts a pixel or two around the press point first", during.slice(0, 3));
+  check(during.slice(-2).every((e) => near(e, ev[up])), "and settles around the release point", during.slice(-3));
 
   console.log("6. regular session default");
   const plain = await openOn({});
@@ -230,6 +248,9 @@ try {
   await call("click", { session_id: plain, selector: "#btn" });
   const p = clickShape(await evalValue(plain, EVENTS));
   check(p.moves.length === 1 && p.clicks.length === 1, "default off: one mousemove, one click", { moves: p.moves.length, clicks: p.clicks.length });
+  const held = await call("click", { session_id: plain, selector: "#btn", hold_ms: 8000 });
+  const ph = clickShape(await evalValue(plain, EVENTS));
+  check(!held.isError && ph.clicks.length === 1 && ph.held >= 7990 && ph.held <= 8500, "default off: hold_ms 8000 holds 8 s and clicks once", { error: held.isError && first(held), held: ph.held, clicks: ph.clicks.length });
   await call("type_text", { session_id: plain, selector: "#name", text: "Hi" });
   ev = await evalValue(plain, EVENTS);
   check((await value(plain, "#name")) === "Hi" && !ev.some((e) => e.t === "keydown"), "default off: type_text fills without key events");

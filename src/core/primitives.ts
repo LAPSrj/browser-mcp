@@ -440,6 +440,10 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
         "Skip actionability checks (visible, enabled, stable). Doesn't prove a real user can reach it; use hit_test for that.",
       ),
       position: z.object({ x: z.number(), y: z.number() }).optional().describe("px offset from the element's top-left"),
+      hold_ms: z.number().min(0).max(30000).optional().describe(
+        "Hold the button down this long, e.g. for a press-and-hold check. With human_behavior the hold varies by up to 500 ms " +
+          "either way (at least 50 ms). Default: no hold, or 50-150 ms with human_behavior.",
+      ),
       ...timeoutField,
       ...targetField,
       ...useSchemaField,
@@ -482,6 +486,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       await pointerActionFailingFastWhenCovered(locator, "click", selector, {
         button: p.button,
         clickCount: p.click_count,
+        delay: p.hold_ms,
         force: p.force,
         position: p.position,
         timeout: p.timeout,
@@ -621,7 +626,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
   },
 
   drag: {
-    description: "Drag one element onto another.",
+    description:
+      "Drag one element onto another. With human_behavior the pointer shifts a little while gripping, wobbles and sometimes " +
+      "hesitates along the way, and settles before releasing.",
     schema: {
       from_selector: z.string(),
       to_selector: z.string(),

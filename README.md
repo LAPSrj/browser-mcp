@@ -288,6 +288,13 @@ connection refused, and HTTP 5xx are reported with clear error messages.
 navigation occurred (new URL + title), page errors after navigation, and
 warnings when `force:true` is used on a disabled element.
 
+`click` with `hold_ms` (up to 30000) keeps the button down that long, for
+press-and-hold checks. With `human_behavior` the hold varies by up to 500 ms
+either way on each click, and is at least 50 ms. With `human_behavior`,
+`drag` shifts the pointer a pixel or two while gripping, carries it slower
+than a plain move with a small wobble and sometimes a pause, and settles over
+the target before releasing.
+
 ```json
 { "tool": "click", "params": { "session_id": "...", "selector": "#submit", "button": "left" } }
 { "tool": "type_text", "params": { "session_id": "...", "selector": "#email", "text": "a@b.com", "press_enter": true } }

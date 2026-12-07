@@ -1,5 +1,5 @@
 import type { Page, Frame, Locator, FrameLocator } from "playwright";
-import { isHuman, pointerLikeAPerson } from "./human.js";
+import { isHuman, pointerLikeAPerson, sleep } from "./human.js";
 
 // Frame-pierce delimiter for cross-frame selectors. Whitespace-padded `>>>`
 // chains `frameLocator()` calls; the final segment becomes a `locator()`
@@ -70,6 +70,29 @@ export function frameByUrl(page: Page, text: string): Frame {
 const COVERED_GIVE_UP_MS = 5000;
 
 /**
+ * A click that holds the button `opts.delay` ms. Playwright's own `delay`
+ * counts the hold against the action timeout, so a hold past the timeout
+ * fails with the button down and the retry presses again. Here the timeout
+ * covers only the actionability checks (a trial click), then the mouse
+ * presses at the element's center (or `position`), as Playwright's click does.
+ */
+async function clickAndHold(locator: Locator, opts: Record<string, unknown>, timeout: number | undefined): Promise<void> {
+  await locator.click({ ...opts, timeout, trial: true });
+  const box = await locator.boundingBox({ timeout });
+  if (!box) throw new Error("the element has no box on the page (hidden or detached).");
+  const position = opts.position as { x: number; y: number } | undefined;
+  const page = locator.page();
+  await page.mouse.move(box.x + (position ? position.x : box.width / 2), box.y + (position ? position.y : box.height / 2));
+  const button = (opts.button as "left" | "right" | "middle" | undefined) ?? "left";
+  const clickCount = (opts.clickCount as number | undefined) ?? 1;
+  for (let i = 1; i <= clickCount; i++) {
+    await page.mouse.down({ button, clickCount: i });
+    await sleep(opts.delay as number);
+    await page.mouse.up({ button, clickCount: i });
+  }
+}
+
+/**
  * Click or hover `locator`, failing after COVERED_GIVE_UP_MS when another
  * element keeps intercepting pointer events. Playwright otherwise retries
  * for the whole timeout (30 s by default) although a full-screen overlay or
@@ -87,9 +110,11 @@ export async function pointerActionFailingFastWhenCovered(
   const act = (timeout: number | undefined) =>
     isHuman(locator.page())
       ? pointerLikeAPerson(locator, kind, opts, timeout)
-      : kind === "click"
-        ? locator.click({ ...opts, timeout })
-        : locator.hover({ ...opts, timeout });
+      : kind === "hover"
+        ? locator.hover({ ...opts, timeout })
+        : opts.delay
+          ? clickAndHold(locator, opts, timeout)
+          : locator.click({ ...opts, timeout });
 
   if (opts.force || (opts.timeout !== undefined && opts.timeout <= COVERED_GIVE_UP_MS)) {
     await act(opts.timeout);

@@ -22,6 +22,9 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const between = (min: number, max: number) => min + Math.random() * (max - min);
 /** How long a person holds a key or mouse button down. */
 export const holdMs = () => between(45, 120);
+/** How long a click holds the button: 50-150 ms, or `requested` give or take 500 ms (at least 50). */
+export const clickHoldMs = (requested?: number) =>
+  requested === undefined ? between(50, 150) : Math.max(50, requested + between(-500, 500));
 
 async function viewportOf(page: Page): Promise<{ width: number; height: number }> {
   return page.viewportSize() ?? (await page.evaluate(() => ({ width: innerWidth, height: innerHeight })));
@@ -96,8 +99,13 @@ const SPEEDS: Array<(s: number) => number> = [
   (s) => (s < 0.5 ? 2 * s * s : 1 - (-2 * s + 2) ** 2 / 2), // ease in and out
 ];
 
-/** One movement along a random path and speed, lasting `ms`, one whole-pixel mousemove every 6-14 ms. */
-async function sweep(page: Page, from: Point, to: Point, ms: number): Promise<void> {
+/**
+ * One movement along a random path and speed, lasting `ms`, one whole-pixel
+ * mousemove every 6-14 ms. `dragging` adds the wobble of a hand holding the
+ * button down (a drifting offset of up to about 4 px) and sometimes a short
+ * hesitation partway.
+ */
+async function sweep(page: Page, from: Point, to: Point, ms: number, dragging = false): Promise<void> {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
@@ -105,14 +113,32 @@ async function sweep(page: Page, from: Point, to: Point, ms: number): Promise<vo
   const path = pick(PATHS)(from, to, n, dist);
   const speed = pick(SPEEDS);
   const steps = Math.min(60, Math.max(4, Math.round(ms / 10)));
+  const pauseAt = dragging && Math.random() < 0.35 ? Math.floor(steps * between(0.3, 0.7)) : -1;
+  let wobble = { x: 0, y: 0 };
   let last = from;
   for (let i = 1; i <= steps; i++) {
-    const p = i === steps ? to : path(speed(i / steps));
+    let p = i === steps ? to : path(speed(i / steps));
+    if (dragging && i < steps) {
+      // Each step keeps 60% of the last offset, so it drifts instead of buzzing.
+      wobble = { x: wobble.x * 0.6 + between(-1.5, 1.5), y: wobble.y * 0.6 + between(-1.5, 1.5) };
+      p = { x: p.x + wobble.x, y: p.y + wobble.y };
+    }
     const next = { x: Math.round(p.x), y: Math.round(p.y) };
     if (next.x !== last.x || next.y !== last.y) await page.mouse.move(next.x, next.y);
     last = next;
-    await sleep(between(6, 14));
+    await sleep(i === pauseAt ? between(80, 250) : between(6, 14));
   }
+}
+
+/** Small moves of 1-2 px around `at` for about `ms`, ending back on it, the way a hand shifts while holding the button. */
+async function tremble(page: Page, at: Point, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const off = () => pick([-2, -1, 1, 2]);
+    await page.mouse.move(at.x + off(), at.y + off());
+    await sleep(between(30, 90));
+  }
+  await page.mouse.move(at.x, at.y);
 }
 
 /**
@@ -120,16 +146,17 @@ async function sweep(page: Page, from: Point, to: Point, ms: number): Promise<vo
  * random path shape and speed profile each time, taking longer for far or
  * small targets (Fitts's law), and on longer moves sometimes overshooting
  * and correcting. Playwright's own move jumps straight there in one event.
- * `targetWidth` is the element's width in px.
+ * `targetWidth` is the element's width in px. `dragging` (the button is
+ * held) moves 20-50% slower and wobbles (see sweep).
  */
-export async function moveMouseLikeAPerson(page: Page, x: number, y: number, targetWidth = 40): Promise<void> {
+export async function moveMouseLikeAPerson(page: Page, x: number, y: number, targetWidth = 40, dragging = false): Promise<void> {
   const from = lastMouse.get(page) ?? {
     x: Math.max(0, Math.round(x + between(-300, 300))),
     y: Math.max(0, Math.round(y + between(-200, 200))),
   };
   const to = { x, y };
   const dist = Math.hypot(x - from.x, y - from.y);
-  const ms = (120 + 140 * Math.log2(dist / Math.max(8, targetWidth) + 1)) * between(0.8, 1.25);
+  const ms = (120 + 140 * Math.log2(dist / Math.max(8, targetWidth) + 1)) * between(0.8, 1.25) * (dragging ? between(1.2, 1.5) : 1);
   await page.mouse.move(from.x, from.y);
   if (dist > 150 && Math.random() < 0.3) {
     // Overshoot by 3-8% of the distance, a little off the line, then correct.
@@ -138,11 +165,11 @@ export async function moveMouseLikeAPerson(page: Page, x: number, y: number, tar
       x: Math.round(x + (x - from.x) * over + between(-6, 6)),
       y: Math.round(y + (y - from.y) * over + between(-6, 6)),
     };
-    await sweep(page, from, past, ms * 0.85);
+    await sweep(page, from, past, ms * 0.85, dragging);
     await sleep(between(30, 90));
-    await sweep(page, past, to, between(80, 160));
+    await sweep(page, past, to, between(80, 160), dragging);
   } else {
-    await sweep(page, from, to, ms);
+    await sweep(page, from, to, ms, dragging);
   }
   lastMouse.set(page, to);
 }
@@ -192,7 +219,7 @@ export async function scrollIntoViewLikeAPerson(locator: Locator, timeout?: numb
  * Click or hover the way a person would: wheel the element into view,
  * Playwright's actionability checks (a trial run that doesn't act), a curved
  * mouse path to a random point in the middle of the element (or `position`),
- * and a 50-150 ms press for each click.
+ * and a press held for clickHoldMs(opts.delay) for each click.
  */
 export async function pointerLikeAPerson(
   locator: Locator,
@@ -215,12 +242,16 @@ export async function pointerLikeAPerson(
   for (let i = 1; i <= clickCount; i++) {
     if (i > 1) await sleep(between(80, 140));
     await page.mouse.down({ button, clickCount: i });
-    await sleep(between(50, 150));
+    await sleep(clickHoldMs(opts.delay as number | undefined));
     await page.mouse.up({ button, clickCount: i });
   }
 }
 
-/** Drag from one element to another with the mouse held down along a curved path. */
+/**
+ * Drag from one element to another: press, shift a pixel or two while
+ * gripping, carry the pointer slower than a plain move with a wobble and
+ * sometimes a hesitation, settle over the target, and release on the point aimed at.
+ */
 export async function dragLikeAPerson(from: Locator, to: Locator, timeout?: number): Promise<void> {
   const page = from.page();
   await scrollIntoViewLikeAPerson(from, timeout);
@@ -229,11 +260,11 @@ export async function dragLikeAPerson(from: Locator, to: Locator, timeout?: numb
   await moveMouseLikeAPerson(page, start.x, start.y, start.width);
   await sleep(between(40, 150));
   await page.mouse.down();
-  await sleep(between(120, 250));
+  await tremble(page, start, between(120, 250));
   await to.hover({ timeout, trial: true });
   const end = await pointIn(to, timeout);
-  await moveMouseLikeAPerson(page, end.x, end.y, end.width);
-  await sleep(between(80, 200));
+  await moveMouseLikeAPerson(page, end.x, end.y, end.width, true);
+  await tremble(page, end, between(80, 200));
   await page.mouse.up();
 }
 
