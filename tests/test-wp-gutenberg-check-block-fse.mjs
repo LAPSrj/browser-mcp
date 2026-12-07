@@ -81,7 +81,11 @@ try {
   await page.fill("#user_login", WP_USER);
   await page.fill("#user_pass", WP_PASS);
   await page.click("#wp-submit");
-  await page.waitForURL((u) => !u.toString().includes("wp-login.php"), { timeout: 30000 });
+  // The "Confirm your administration email" screen comes after a successful login.
+  await page.waitForURL(
+    (u) => !u.toString().includes("wp-login.php") || u.searchParams.get("action") === "confirm_admin_email",
+    { timeout: 30000 },
+  );
 
   // Open the template-locked page editor
   await page.goto(`${WP_URL}/wp-admin/post.php?post=${POST_ID}&action=edit`, { waitUntil: "load" });

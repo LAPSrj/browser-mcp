@@ -128,6 +128,13 @@ export function createBlockHtmlHandler(
         };
       }
 
+      // A selected block (insert_block leaves the new block selected) renders
+      // placeholders for its empty fields. The frontend has no selection, so
+      // read the deselected render. The settle wait below sees the re-render.
+      await resolved.page.evaluate(() => {
+        (window as any).wp.data.dispatch("core/block-editor").clearSelectedBlock();
+      });
+
       // Pick the resolution mode. "auto" detects a core/post-content leaf in
       // the canvas tree — the WP invariant signaling that post body lives in
       // a nested BlockEditorProvider invisible to core/block-editor.getBlocks().

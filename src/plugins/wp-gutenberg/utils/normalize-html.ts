@@ -19,7 +19,8 @@ import type { Page } from "playwright";
  *     identified as RichText (class="rich-text", role="textbox", or
  *     contenteditable) — leaves real frontend aria-label/style alone.
  *   - The block wrapper (originally data-block) gets its useBlockProps
- *     decoration stripped: aria-label="Block: …", draggable="true",
+ *     decoration stripped: aria-label="Block: …", draggable="true" (or
+ *     data-draggable="true", its name while the caret is in the block),
  *     tabindex="0", and the bare "wp-block" class — but only on the
  *     wrapper, so user content keeps its own draggable/aria-label/tabindex.
  *     A wrapper whose block the store disables also loses tabindex="-1",
@@ -276,6 +277,9 @@ export async function normalizeBlockHtmlOnPage(
         const al = el.getAttribute("aria-label");
         if (al && /^Block:\s/.test(al)) el.removeAttribute("aria-label");
         if (el.getAttribute("draggable") === "true") el.removeAttribute("draggable");
+        // While the caret is in a RichText or input, Gutenberg's Firefox
+        // drag fix renames the wrapper's draggable to data-draggable.
+        if (el.getAttribute("data-draggable") === "true") el.removeAttribute("data-draggable");
         // useBlockProps applies tabindex={0} for editor focusability — only
         // the exact value "0" on the wrapper, not user-set tabindex on
         // nested content.

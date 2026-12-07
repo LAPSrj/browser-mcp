@@ -14,6 +14,8 @@
  *      that drops the anchor still shows a difference.
  *   5. Ids the blocks don't generate (user ids, href="#…") are untouched.
  *   6. A tag mismatch stops pairing; no frontend found drops editor ids.
+ *   7. The wrapper's data-draggable="true" (set while the caret is in the
+ *      block) is stripped; nested content keeps its own.
  *
  * Usage: node tests/test-wp-gutenberg-block-html-ids.mjs
  */
@@ -107,6 +109,19 @@ try {
     assert(r.frontend.includes('id="auto-abc-1"'), "tag mismatch keeps the frontend id");
     const r2 = await run(page, editor, null);
     assert(r2.frontend === null && r2.editor === "<section><h2>T</h2></section>", "no frontend drops editor ids", r2.editor);
+  }
+
+  console.log("\n7. data-draggable after typing in a block");
+  {
+    await setStore(page, { [C1]: {} });
+    const editor =
+      `<section data-block="${C1}" data-draggable="true"><div data-draggable="true">x</div></section>`;
+    const norm = await normalizeBlockHtmlOnPage(page, editor);
+    assert(
+      norm === `<section><div data-draggable="true">x</div></section>`,
+      "wrapper loses data-draggable, nested content keeps it",
+      norm,
+    );
   }
 } finally {
   await browser.close();
