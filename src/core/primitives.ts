@@ -120,6 +120,29 @@ const selectorField = {
 const timeoutField = {
   timeout: z.number().optional().describe("ms (default 30000)"),
 };
+const mediaEnums = {
+  reduced_motion: z.enum(["reduce", "no-preference"]),
+  color_scheme: z.enum(["light", "dark"]),
+  forced_colors: z.enum(["active", "none"]),
+  contrast: z.enum(["more", "no-preference"]),
+};
+const mediaFeatureNames: Record<keyof typeof mediaEnums, string> = {
+  reduced_motion: "prefers-reduced-motion",
+  color_scheme: "prefers-color-scheme",
+  forced_colors: "forced-colors (Windows high contrast)",
+  contrast: "prefers-contrast",
+};
+/** emulate_media's features; on open_session they're its starting settings. */
+function mediaFields(nullable: boolean) {
+  return Object.fromEntries(
+    Object.entries(mediaEnums).map(([k, e]) => [
+      k,
+      (nullable ? e.nullable() : e).optional().describe(
+        mediaFeatureNames[k as keyof typeof mediaEnums] + (nullable ? "" : ". Change later with emulate_media"),
+      ),
+    ]),
+  );
+}
 const downloadDirField = z.string().optional();
 const DOWNLOAD_DIR_FORMS =
   "Linux path (absolute, relative, or ~/...); on WSL also C:\\... or \\\\wsl.localhost\\<distro>\\.... Created if missing.";
@@ -205,6 +228,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
       ).optional().describe(
         "Accept invalid TLS certs, e.g. self-signed local dev (default false; otherwise the page shows a browser error)",
       ),
+      ...mediaFields(false),
       download_dir: downloadDirField.describe(
         "Downloads folder. " + DOWNLOAD_DIR_FORMS +
           " Default: the browser's own Downloads setting for attach_cdp, <output_dir>/downloads otherwise.",
@@ -271,6 +295,25 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
     },
   },
 
+  emulate_media: {
+    description:
+      "Set the user preferences a session's tabs report to CSS media queries and matchMedia: reduced motion, color scheme, " +
+      "forced colors and contrast. Applies to every tab of the session, including tabs opened later, until it closes; " +
+      "open_session takes the same options. An omitted feature keeps its setting. null goes back to the default: light, " +
+      "no-preference and none, or with attach_cdp the browser's own setting. CSS updates at once; reload to rerun scripts that " +
+      "read matchMedia only while loading. A popup gets the settings right after it opens. A tab with a dialog waiting gets " +
+      "them once it's answered (listed in applies_after_dialog). Returns the session's settings.",
+    schema: {
+      session_id: z.string(),
+      ...mediaFields(true),
+    },
+    handler: async (p) => {
+      const { session_id, ...changes } = p;
+      const { media, applies_after_dialog } = await sessionManager.emulateMedia(session_id, changes);
+      return json({ session_id, media, ...(applies_after_dialog.length > 0 ? { applies_after_dialog } : {}) });
+    },
+  },
+
   claim_tab: {
     description:
       "Take ownership of an unowned tab in the shared browser (e.g. a rel=\"noopener\" popup, or a tab open before attach). " +
@@ -314,6 +357,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
         locale: z.string().optional(),
         timezone: z.string().optional(),
         has_touch: z.boolean().optional(),
+        media: z.object(mediaFields(true)).optional(),
         browser: z.enum(["chromium", "firefox", "webkit"]),
         paused_at: z.string(),
       }).describe("pause_session's snapshot, unchanged"),

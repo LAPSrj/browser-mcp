@@ -5,21 +5,19 @@ import { isWindowsPath, isWsl, toLocalPath, winToWslPath } from "../utils/wsl.js
 
 // Tracks the files a session downloads and where they end up.
 //
-// attach_cdp: connectOverCDP sends Browser.setDownloadBehavior pointing the
-// browser at a temp folder on the machine running browser-mcp, with files
-// named by GUID. When the browser runs on Windows and browser-mcp in WSL,
-// that folder is a Linux path the browser can't write to, and every download
-// fails with "Couldn't download - Download error" (verified live on Edge).
-// We switch the browser back to its own download settings (its Downloads
-// folder, real filenames) and read where it saved each file from the
-// Browser.downloadProgress events.
+// attach_cdp: the browser keeps its own download settings (its Downloads
+// folder, real filenames). An older browser-mcp's connectOverCDP pointed it
+// at a temp folder on the machine running browser-mcp, which a Windows browser
+// can't write to from WSL, so we set the browser's own behavior again. The
+// connection uses noDefaults, so Playwright fires no "download" events; we
+// track downloads from the browser's Browser.downloadWillBegin and
+// Browser.downloadProgress events instead. A download belongs to the session
+// whose tab has the frame it started in, which keeps a shared profile from
+// mixing up downloads between sessions.
 //
-// Other sessions: Playwright keeps each download in a GUID-named temp file
-// that is deleted with the session, so we copy it out under its real name.
-//
-// Ownership comes from Playwright's per-page "download" event, which only
-// fires on pages this session tracks. That keeps a shared attach_cdp profile
-// from mixing up downloads between sessions.
+// Other sessions: Playwright's per-page "download" event. Playwright keeps
+// each download in a GUID-named temp file that is deleted with the session,
+// so we copy it out under its real name.
 
 export type DownloadState = "in_progress" | "completed" | "failed";
 
@@ -46,15 +44,14 @@ interface BrowserReport {
 
 const MAX_RECORDS = 200;
 const MAX_BROWSER_REPORTS = 500;
-// The browser's progress event and Playwright's finished event arrive on
-// different CDP sessions, in either order.
-const BROWSER_REPORT_WAIT_MS = 5000;
+
+type Rec = DownloadInfo & { reported: boolean };
 
 export class DownloadTracker {
-  private records: Array<DownloadInfo & { reported: boolean }> = [];
+  private records: Rec[] = [];
   private nextId = 1;
   private dir: string | undefined;
-  private watched = new WeakSet<Page>();
+  private watched = new Set<Page>();
   private listeners = new Set<() => void>();
   private cdp?: CDPSession;
   private browserReports = new Map<string, BrowserReport>();
@@ -75,6 +72,13 @@ export class DownloadTracker {
    */
   async useBrowserDownloadSettings(browser: Browser): Promise<void> {
     const cdp = await browser.newBrowserCDPSession();
+    cdp.on("Browser.downloadWillBegin", (e) => {
+      this.pageOfFrame(e.frameId)
+        .then((page) => {
+          if (page) return this.trackBrowserDownload(page, e);
+        })
+        .catch(() => { /* recorded on the entry */ });
+    });
     cdp.on("Browser.downloadProgress", (e) => {
       if (e.state === "inProgress") return;
       this.browserReports.set(e.guid, { state: e.state, filePath: e.filePath });
@@ -107,6 +111,8 @@ export class DownloadTracker {
   watchPage(page: Page): void {
     if (this.watched.has(page)) return;
     this.watched.add(page);
+    page.on("close", () => this.watched.delete(page));
+    if (this.opts.attachCdp) return;
     page.on("download", (d) => {
       this.track(page, d).catch(() => { /* recorded on the entry */ });
     });
@@ -142,12 +148,12 @@ export class DownloadTracker {
     if (this.cdp) await this.cdp.detach().catch(() => {});
   }
 
-  private async track(page: Page, d: Download): Promise<void> {
-    const rec: DownloadInfo & { reported: boolean } = {
+  private addRecord(page: Page, url: string, suggestedFilename: string): Rec {
+    const rec: Rec = {
       id: this.nextId++,
       tab_id: this.opts.tabIdOf(page),
-      url: d.url(),
-      suggested_filename: d.suggestedFilename(),
+      url,
+      suggested_filename: suggestedFilename,
       state: "in_progress",
       started_at: new Date().toISOString(),
       reported: false,
@@ -157,19 +163,14 @@ export class DownloadTracker {
       const i = this.records.findIndex((r) => r.reported);
       this.records.splice(i >= 0 ? i : 0, 1);
     }
-    // The folder in effect when the download started, not when it finished.
-    const dir = this.dir;
     this.notify();
+    return rec;
+  }
+
+  /** Run what finishes a download's entry; an error marks it failed. */
+  private async finish(rec: Rec, work: () => Promise<void>): Promise<void> {
     try {
-      const failure = await d.failure();
-      if (failure) {
-        rec.state = "failed";
-        rec.error = failure;
-      } else if (this.opts.attachCdp) {
-        await this.locateBrowserFile(rec, d, dir);
-      } else {
-        await this.saveCopy(rec, d, dir ?? this.opts.fallbackDir);
-      }
+      await work();
     } catch (e) {
       rec.state = "failed";
       rec.error = (e as Error).message;
@@ -179,11 +180,54 @@ export class DownloadTracker {
     }
   }
 
-  private async locateBrowserFile(rec: DownloadInfo, d: Download, dir: string | undefined): Promise<void> {
-    // Playwright names its (unused) copy after the browser's download GUID.
-    const guid = path.basename(await d.path());
-    const report = await this.browserReport(guid);
-    if (!report?.filePath) {
+  private async track(page: Page, d: Download): Promise<void> {
+    const rec = this.addRecord(page, d.url(), d.suggestedFilename());
+    // The folder in effect when the download started, not when it finished.
+    const dir = this.dir;
+    await this.finish(rec, async () => {
+      const failure = await d.failure();
+      if (failure) {
+        rec.state = "failed";
+        rec.error = failure;
+      } else {
+        await this.saveCopy(rec, d, dir ?? this.opts.fallbackDir);
+      }
+    });
+  }
+
+  private async trackBrowserDownload(page: Page, e: { guid: string; url: string; suggestedFilename: string }): Promise<void> {
+    const rec = this.addRecord(page, e.url, e.suggestedFilename);
+    const dir = this.dir;
+    await this.finish(rec, async () => {
+      const report = await this.browserReport(e.guid);
+      if (!report) throw new Error("Session closed before the download finished.");
+      if (report.state === "canceled") throw new Error("The download was canceled.");
+      await this.placeBrowserFile(rec, report, dir);
+    });
+  }
+
+  /** The watched tab with the frame a download started in, or null for another session's tab. */
+  private async pageOfFrame(frameId: string): Promise<Page | null> {
+    for (const page of this.watched) {
+      if (page.isClosed()) continue;
+      const cdp = await page.context().newCDPSession(page).catch(() => null);
+      if (!cdp) continue;
+      try {
+        const { frameTree } = await cdp.send("Page.getFrameTree");
+        const has = (node: typeof frameTree): boolean =>
+          node.frame.id === frameId || (node.childFrames ?? []).some(has);
+        if (has(frameTree)) return page;
+      } catch {
+        // page closed mid-check
+      } finally {
+        await cdp.detach().catch(() => {});
+      }
+    }
+    return null;
+  }
+
+  private async placeBrowserFile(rec: DownloadInfo, report: BrowserReport, dir: string | undefined): Promise<void> {
+    if (!report.filePath) {
       rec.state = "completed";
       rec.error = "The browser finished the download but didn't report where it saved the file. Check its download folder.";
       return;
@@ -219,28 +263,27 @@ export class DownloadTracker {
     rec.state = "completed";
   }
 
+  /** The browser's final report on a download, once it finishes; undefined if the session closes first. */
   private async browserReport(guid: string): Promise<BrowserReport | undefined> {
-    const deadline = Date.now() + BROWSER_REPORT_WAIT_MS;
     for (;;) {
       const report = this.browserReports.get(guid);
       if (report) {
         this.browserReports.delete(guid);
         return report;
       }
-      const left = deadline - Date.now();
-      if (left <= 0 || this.closed) return undefined;
-      await this.changed(left);
+      if (this.closed) return undefined;
+      await this.changed();
     }
   }
 
-  private changed(ms: number): Promise<void> {
+  private changed(ms?: number): Promise<void> {
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
         this.listeners.delete(done);
         resolve();
       };
-      const timer = setTimeout(done, ms);
+      const timer = ms === undefined ? undefined : setTimeout(done, ms);
       this.listeners.add(done);
     });
   }

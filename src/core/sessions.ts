@@ -30,7 +30,7 @@ import { gotoUntilPrompt, PromptTracker, type PromptInfo } from "./prompts.js";
  * windows browser-mcp hides. A browser we launched (or another session launched
  * on the same profile) has it in its launch record; for a browser the user
  * started (attach_cdp: "http://…") CDP reports it. null on other platforms,
- * or when CDP can't report it.
+ * for a Linux browser on WSL, or when CDP can't report it.
  */
 async function windowBrowserPid(browser: Browser, attachCdp: AttachCdpHandle | undefined): Promise<number | null> {
   if (!isWsl() && process.platform !== "win32") return null;
@@ -38,6 +38,8 @@ async function windowBrowserPid(browser: Browser, attachCdp: AttachCdpHandle | u
   try {
     const cdp = await browser.newBrowserCDPSession();
     try {
+      // A Linux process id would pick out an unrelated Windows process's windows.
+      if (isWsl() && !(await cdp.send("Browser.getVersion")).userAgent.includes("Windows")) return null;
       const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
       return processInfo.find((p) => p.type === "browser")?.id ?? null;
     } finally {
@@ -141,6 +143,30 @@ async function keepPageRendering(page: Page): Promise<void> {
   await cdp.send("Page.startScreencast", { format: "jpeg", quality: 10 });
 }
 
+const focusEmulated = new WeakMap<Page, Promise<void>>();
+
+/**
+ * Make an attach_cdp tab act focused while its window isn't (document.hasFocus,
+ * focus events, :focus styles), as Playwright does for every tab without
+ * connectOverCDP's noDefaults.
+ */
+function emulateFocus(page: Page, tabId: string): Promise<void> {
+  let done = focusEmulated.get(page);
+  if (!done) {
+    done = (async () => {
+      // Never detached: the override lasts only while this CDP session is attached.
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    })().catch((e) => {
+      if (!page.isClosed()) {
+        console.error(`[browser-mcp] could not make tab "${tabId}" act focused (${(e as Error).message})`);
+      }
+    });
+    focusEmulated.set(page, done);
+  }
+  return done;
+}
+
 const targetIds = new WeakMap<Page, string>();
 
 /** A page's CDP target id, which other browser-mcp processes can close it by. null if the page closed. */
@@ -199,7 +225,67 @@ async function loadRestoredTabs(context: BrowserContext): Promise<void> {
   }
 }
 
-export interface OpenSessionOptions {
+/**
+ * Media features a session emulates (emulate_media). An omitted feature isn't
+ * changed. null goes back to the session's default: Playwright's defaults, or
+ * the browser's own setting with attach_cdp.
+ */
+export interface MediaSettings {
+  reduced_motion?: "reduce" | "no-preference" | null;
+  color_scheme?: "light" | "dark" | null;
+  forced_colors?: "active" | "none" | null;
+  contrast?: "more" | "no-preference" | null;
+}
+
+// Playwright-launched contexts emulate these defaults from the start. null
+// sends them instead of "no-override", which Firefox ignores for every
+// feature and WebKit for reduced motion (verified live).
+const PLAYWRIGHT_MEDIA = {
+  reduced_motion: { option: "reducedMotion", default: "no-preference" },
+  color_scheme: { option: "colorScheme", default: "light" },
+  forced_colors: { option: "forcedColors", default: "none" },
+  contrast: { option: "contrast", default: "no-preference" },
+} as const;
+
+/** The features media sets, leaving out omitted ones. */
+function setMedia(media: MediaSettings): MediaSettings {
+  return Object.fromEntries(
+    Object.keys(PLAYWRIGHT_MEDIA)
+      .map((k) => [k, media[k as keyof MediaSettings]])
+      .filter(([, v]) => v !== undefined),
+  );
+}
+
+/**
+ * Emulate a session's media settings on one of its pages. Set per page, never
+ * as context options: Firefox can't turn off a context's forced colors from a
+ * page (verified live). On an attached browser every feature is sent, unset
+ * ones as null: Playwright fills an omitted one with its own default, which
+ * would replace the browser's setting (verified live).
+ */
+async function applyMedia(page: Page, media: MediaSettings, attached: boolean): Promise<void> {
+  if (Object.keys(media).length === 0) return;
+  const options: Record<string, string | null> = {};
+  for (const [k, f] of Object.entries(PLAYWRIGHT_MEDIA)) {
+    const v = media[k as keyof MediaSettings];
+    if (attached) options[f.option] = v ?? null;
+    else if (v !== undefined) options[f.option] = v ?? f.default;
+  }
+  await page.emulateMedia(options);
+}
+
+/** For an applyMedia the caller doesn't wait for: report a failure unless the tab closed. */
+function logMediaFailure(apply: Promise<void>, page: Page, tabId: string): void {
+  apply.catch((e) => {
+    if (!page.isClosed()) {
+      console.error(`[browser-mcp] could not apply the session's media settings to tab "${tabId}" (${(e as Error).message})`);
+    }
+  });
+}
+
+const STOP_EMULATING_MEDIA = { reducedMotion: null, colorScheme: null, forcedColors: null, contrast: null };
+
+export interface OpenSessionOptions extends MediaSettings {
   browser?: BrowserName;
   viewport?: { width: number; height: number };
   url?: string;
@@ -360,6 +446,8 @@ export interface SessionSnapshot {
   locale?: string;
   timezone?: string;
   has_touch?: boolean;
+  /** The session's emulate_media settings at pause time. */
+  media?: MediaSettings;
   /** Browser engine. resume_session refuses if the consumer requests a different engine. */
   browser: BrowserName;
   /** ISO timestamp the snapshot was taken — for debugging stale snapshots. */
@@ -410,6 +498,8 @@ interface Session {
   windowPid: number | null;
   /** Input on this session's tabs acts like a person (open_session human_behavior). */
   humanBehavior: boolean;
+  /** Media features every tab of the session emulates (open_session, emulate_media). */
+  media: MediaSettings;
   downloads: DownloadTracker;
   prompts: PromptTracker;
   /** The context "dialog" listener, removed on close: an attach_cdp context outlives the session. */
@@ -491,6 +581,7 @@ class SessionManager {
     }
     const id = randomUUID();
     const viewport = opts.viewport ?? DEFAULT_VIEWPORT;
+    const media = setMedia(opts);
 
     // Video-enabled sessions are deliberately short-lived — video files get
     // huge fast, and "I forgot to stop recording" should cost you minutes,
@@ -537,10 +628,15 @@ class SessionManager {
 
       const explicitEndpoint =
         typeof opts.attach_cdp === "string" ? opts.attach_cdp : undefined;
+      // Without noDefaults, Playwright sets light / no-preference media and
+      // focus emulation on every tab of the browser, the user's own included,
+      // and resets the emulate_media settings of sessions already attached
+      // (verified live). Session tabs get focus emulation from emulateFocus.
+      const connectOptions = { noDefaults: true };
 
       if (explicitEndpoint) {
         // user-managed browser: connect to the URL they gave us, no auto-launch
-        browser = await playwright().chromium.connectOverCDP(explicitEndpoint);
+        browser = await playwright().chromium.connectOverCDP(explicitEndpoint, connectOptions);
       } else {
         // config-driven auto-launch
         const isWslOrWin = isWsl() || process.platform === "win32";
@@ -559,7 +655,7 @@ class SessionManager {
           userDataDirOverride: opts.user_data_dir,
           restorePreviousTabs: opts.restore_previous_tabs === true,
         });
-        browser = await playwright().chromium.connectOverCDP(attachCdp.endpoint);
+        browser = await playwright().chromium.connectOverCDP(attachCdp.endpoint, connectOptions);
       }
       try {
         await downloads.useBrowserDownloadSettings(browser);
@@ -613,10 +709,13 @@ class SessionManager {
 
       // A browser other active sessions use: one launched by another session
       // on the same profile, or an endpoint URL that sessions in this or
-      // another browser-mcp process are attached to. Their tabs stay open.
+      // another browser-mcp process are attached to (another process is seen
+      // only through a Windows browser's process id). Their tabs stay open.
       const attachedToExisting = attachCdp
         ? attachCdp.attachedVia === "existing"
-        : windowPid !== null && this.browserInUse(windowPid);
+        : windowPid !== null
+          ? this.browserInUse(windowPid)
+          : [...this.sessions.values()].some((o) => o.openFields.attach_cdp === opts.attach_cdp);
 
       if (attachedToExisting) {
         // Multi-server mode: another browser-mcp session is already attached
@@ -736,6 +835,16 @@ class SessionManager {
         throw e;
       }
     }
+    if (opts.attach_cdp) await emulateFocus(page, "main");
+    try {
+      await applyMedia(page, media, !!opts.attach_cdp);
+    } catch (e) {
+      if (server) {
+        await browser.close().catch(() => {});
+        await server.close().catch(() => {});
+      }
+      throw e;
+    }
 
     downloads.watchPage(page);
     const prompts = new PromptTracker({
@@ -787,6 +896,7 @@ class SessionManager {
       tabSync: Promise.resolve(),
       windowPid,
       humanBehavior: opts.human_behavior ?? !!opts.attach_cdp,
+      media,
       downloads,
       prompts,
       onDialog,
@@ -797,6 +907,7 @@ class SessionManager {
         locale: opts.locale,
         timezone: opts.timezone,
         ignore_https_errors: opts.ignore_https_errors,
+        has_touch: opts.has_touch,
         attach_cdp: opts.attach_cdp,
         auto_launch: opts.auto_launch,
         executable_path: opts.executable_path,
@@ -868,6 +979,7 @@ class SessionManager {
         // but explicit-attention semantics stay intact.
         this.attachPageLifecycle(session, popupPage, tid);
         this.ownPage(session, popupPage);
+        logMediaFailure(applyMedia(popupPage, session.media, session.isAttachCdp), popupPage, tid);
         // A window.open() popup gets its own window; hide it with the rest.
         if (session.windowPid) {
           try {
@@ -889,6 +1001,7 @@ class SessionManager {
    */
   private attachPageLifecycle(session: Session, page: Page, tabId: string): void {
     setHumanBehavior(page, session.humanBehavior);
+    if (session.isAttachCdp) void emulateFocus(page, tabId);
     session.downloads.watchPage(page);
     watchPrompts(session.prompts, page, tabId);
     // Windows attach_cdp tabs share one hidden window, so all but one are
@@ -1245,6 +1358,8 @@ class SessionManager {
     s.pages.set(tid, page);
     s.pageOrder.push(tid);
     this.attachPageLifecycle(s, page, tid);
+    // Not awaited: a dialog no session answered may be open on the tab, and it holds the call.
+    logMediaFailure(applyMedia(page, s.media, s.isAttachCdp), page, tid);
     this.touch(opts.session_id);
     return { tab_id: tid, url: page.url() };
   }
@@ -1299,6 +1414,7 @@ class SessionManager {
       locale: s.pauseFields.locale,
       timezone: s.pauseFields.timezone,
       has_touch: s.pauseFields.has_touch,
+      ...(Object.keys(s.media).length > 0 ? { media: s.media } : {}),
       browser: s.browserName,
       paused_at: new Date().toISOString(),
     };
@@ -1347,6 +1463,7 @@ class SessionManager {
       locale: snap.locale,
       timezone: snap.timezone,
       has_touch: snap.has_touch,
+      ...snap.media,
       storageState: snap.storage_state,
       headless: opts.headless,
       idle_ttl_ms: opts.idle_ttl_ms,
@@ -1389,6 +1506,8 @@ class SessionManager {
     s.activeTabId = tid;
     this.attachPageLifecycle(s, page, tid);
     this.ownPage(s, page);
+    if (s.isAttachCdp) await emulateFocus(page, tid);
+    await applyMedia(page, s.media, s.isAttachCdp);
     if (url) {
       await watchPrompts(s.prompts, page, tid);
       await gotoUntilPrompt(s.prompts, page, url);
@@ -1472,6 +1591,41 @@ class SessionManager {
     return result;
   }
 
+  /**
+   * Change the session's media settings and apply them to all its tabs.
+   * A tab with a held dialog takes them once the dialog is answered (Chromium
+   * and WebKit wait until then, verified live); those tabs are listed.
+   */
+  async emulateMedia(id: string, changes: MediaSettings): Promise<{ media: MediaSettings; applies_after_dialog: string[] }> {
+    const s = this.get(id);
+    s.media = { ...s.media, ...setMedia(changes) };
+    const afterDialog: string[] = [];
+    await Promise.all(
+      [...s.pages.entries()].map(async ([tid, p]) => {
+        const apply = applyMedia(p, s.media, s.isAttachCdp).catch((e) => {
+          if (!p.isClosed()) throw e;
+        });
+        let stop = () => {};
+        const dialog = new Promise<void>((resolve) => {
+          if (s.prompts.blockingDialog(tid)) return resolve();
+          stop = s.prompts.onOpen((info) => {
+            if (info.kind === "dialog" && info.tab_id === tid) resolve();
+          });
+        });
+        try {
+          if (await Promise.race([apply.then(() => false), dialog.then(() => true)])) {
+            afterDialog.push(tid);
+            logMediaFailure(apply, p, tid);
+          }
+        } finally {
+          stop();
+        }
+      }),
+    );
+    this.touch(id);
+    return { media: s.media, applies_after_dialog: afterDialog };
+  }
+
   async closeTab(id: string, tab_id: string): Promise<void> {
     const s = this.get(id);
     if (s.pages.size <= 1) {
@@ -1524,7 +1678,7 @@ class SessionManager {
   async watchSource(session_id: string): Promise<{ open: OpenSessionOptions; storageState?: object }> {
     const s = this.get(session_id);
     const open = Object.fromEntries(
-      Object.entries(s.openFields).filter(([, v]) => v !== undefined),
+      Object.entries({ ...s.openFields, ...s.media }).filter(([, v]) => v !== undefined),
     ) as OpenSessionOptions;
     if (open.useBrowserStack) {
       throw new Error("watch_page doesn't work on BrowserStack sessions: the watcher would keep a BrowserStack session open all the time.");
@@ -1628,6 +1782,12 @@ class SessionManager {
       // The connection stays open, so drop the file-root route, which also
       // turns the HTTP cache back on in the profile's tabs.
       await s.context.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
+      // Tabs that stay open (claimed, or the user's own) would keep the media settings.
+      if (Object.keys(s.media).length > 0) {
+        await Promise.all(
+          [...s.pages.values()].filter((p) => !p.isClosed()).map((p) => p.emulateMedia(STOP_EMULATING_MEDIA).catch(() => {})),
+        );
+      }
       const owned = [...s.ownedPages].filter((p) => !p.isClosed());
       if (owned.length > 0 && s.context.pages().some((p) => !s.ownedPages.has(p))) {
         for (const p of owned) {

@@ -103,6 +103,7 @@ Exhaustive list of `mcp__browser__*` tools by plugin. Tools marked **(contract)*
 | `pause_session`, `resume_session` | snapshot/restore storage state across a close (human-in-loop handover) |
 | `close_browser`, `claim_tab`, `browser_status` | multi-server shared-profile primitives (attach_cdp): force-nuke, take ownership of orphan tabs, introspect coordination state |
 | `set_window` | show the hidden attach_cdp browser window (front, with focus) for the user to log in or answer a prompt, then hide it again (Windows) |
+| `emulate_media` | set the `prefers-reduced-motion`, `prefers-color-scheme`, `forced-colors` and `prefers-contrast` values every tab of a session reports (see Session contract) |
 | `open_tab`, `switch_tab`, `list_tabs`, `close_tab` | tab control inside a session |
 | `navigate`, `go_back`, `go_forward`, `reload` | URL navigation; `navigate` returns actionable diagnostics on page load failures (cert errors, DNS, connection refused, HTTP 5xx) |
 | `click`, `type_text`, `press_key`, `hover`, `scroll`, `drag` | input; `click` returns element metadata (tag, role, href, form action) + navigation result + `force:true` warnings |
@@ -237,6 +238,7 @@ Assertions inside `actions` produce `assertions` output messages but don't fail 
 ### Session contract {#session-contract}
 
 - `open_session({ browser, viewport, ... })` returns `session_id`. The session keeps a Playwright `BrowserContext` alive across calls. Optional `headless`, `record_video`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors` for non-default browser modes (see hazard below for `attach_cdp`); `download_dir` for where downloads go (see Download contract); `useBrowserStack` + `browserStackOs` / `browserStackOsVersion` / `browserStackDevice` for a persistent BrowserStack session (see BrowserStack contract). `ignore_https_errors: true` accepts self-signed / expired / invalid TLS certificates without showing a browser error page — use for local dev servers with self-signed certs.
+- `emulate_media({ session_id, reduced_motion?, color_scheme?, forced_colors?, contrast? })` sets the user preferences the session's tabs report to CSS media queries and `matchMedia`, on every tab including ones opened later, until the session closes; it returns the session's settings. `open_session` takes the same four options and applies them before the first page loads; `pause_session` keeps them. An omitted feature keeps its setting; `null` goes back to the default (light / no-preference / none, or the browser's own setting with `attach_cdp`). A popup gets the settings right after it opens, and a script that read `matchMedia` while loading sees a change only after a reload. A tab with a dialog waiting gets them once it's answered; the result lists it in `applies_after_dialog`. Closing an `attach_cdp` session stops the emulation on tabs that stay open. No `print` media type: Chromium drops it on navigation in browser-mcp's sessions; use `save_pdf`.
 - **Session-aware surfaces** accept optional `session_id` + `tab_id`. Without `session_id`, those tools spin an ephemeral context per call.
 - `close_session({ session_id })` releases the context; `list_sessions()` enumerates active ones.
 
@@ -263,7 +265,7 @@ Assertions inside `actions` produce `assertions` output messages but don't fail 
 - `download_dir` (on `open_session`, or `set_download_dir({ session_id, path })` later; omit `path` to restore the default) accepts a Linux/WSL path (absolute, relative to the server's cwd, or `~/...`) and, on WSL, a Windows path (`C:\...`, `\\wsl.localhost\<distro>\...`). The folder is created if missing. It applies to downloads that start after it's set. On attach_cdp the browser still saves into its own folder first and the file is then moved.
 - A taken name gets ` (1)`, ` (2)`… appended before the extension.
 
-> **Hazard (old browser-mcp on a shared profile):** Playwright's `connectOverCDP` points the browser's downloads at a temp folder on the connecting machine (`/tmp/playwright-artifacts-*`, GUID filenames). browser-mcp undoes that right after connecting. The setting is per browser profile, so a browser-mcp version without this fix attaching to the same profile switches it back for everyone, and downloads fail again until a current version opens a session there. See § Diagnosis › Download fails with a GUID filename.
+> **Hazard (old browser-mcp on a shared profile):** Playwright's `connectOverCDP` without `noDefaults` points the browser's downloads at a temp folder on the connecting machine (`/tmp/playwright-artifacts-*`, GUID filenames). browser-mcp connects with `noDefaults` and sets the browser's own download behavior again right after connecting. The setting is per browser profile, so a browser-mcp version without this fix attaching to the same profile switches it back for everyone, and downloads fail again until a current version opens a session there. See § Diagnosis › Download fails with a GUID filename.
 
 ### Prompt contract {#prompt-contract}
 
@@ -296,7 +298,7 @@ Assertions inside `actions` produce `assertions` output messages but don't fail 
 
 For flows that need to hand off to a human (captcha, MFA prompt, age gate) without losing auth state.
 
-- **`pause_session({ session_id })`** → returns `{ session_id, paused_at, snapshot }`. The `snapshot` is opaque-ish JSON containing `storage_state` (cookies + per-origin localStorage / sessionStorage) plus the launch options (viewport, user_agent, locale, timezone, browser, url at pause time). The original session is closed; treat the returned id as gone.
+- **`pause_session({ session_id })`** → returns `{ session_id, paused_at, snapshot }`. The `snapshot` is opaque-ish JSON containing `storage_state` (cookies + per-origin localStorage / sessionStorage) plus the launch options (viewport, user_agent, locale, timezone, has_touch, the `emulate_media` settings as `media`, browser, url at pause time). The original session is closed; treat the returned id as gone.
 - **`resume_session({ snapshot, ...overrides })`** → opens a NEW session hydrated from the snapshot. Returns a new `session_id`. The browser engine is locked to the snapshot's value (resuming chromium-storageState on firefox would silently drop the cookies); per-call overrides for `headless` / `idle_ttl_ms` / `wall_ttl_ms` / `output_dir` are honored.
 
 What does NOT carry across pause/resume: in-page JS state, scroll position, in-progress form data, dynamic SPA state, secondary tabs. Only the storage layer + launch shape. Use this for "I just need cookies after the user solves the captcha"; not for "the agent was halfway through a multi-step form".
@@ -321,6 +323,8 @@ Coordinated via a sidecar file `<user_data_dir>/.bm-browser.json` (with a `.bm-b
 - **Stale browser-mcp** (a server's PID is no longer alive — process crashed): auto-swept from `attached_sessions` on the next `withSidecarLock` acquisition.
 - **close_session** removes our entry from `attached_sessions`. If others remain, browser stays running — we just disconnect CDP. If we're the last entry (`was_last:true`), THEN the browser tree is `taskkill /F /T`'d and the sidecar removed.
 - **Attach-to-existing** branches DON'T inherit existing pages as their main tab — they call `context.newPage()` so the new session starts on a clean tab. The `restore_previous_tabs:false` default cleanup is also skipped in this branch (otherwise it would close OTHER sessions' tabs).
+
+Attaching doesn't change any tab's settings: browser-mcp connects with Playwright's `noDefaults`, so every tab keeps the browser's own `prefers-color-scheme`, `prefers-reduced-motion`, `forced-colors`, `prefers-contrast` and download behavior, and a session opening doesn't reset another session's `emulate_media` settings. browser-mcp turns on focus emulation for each session's own tabs, so they act focused (`document.hasFocus()`, focus events) while the window is hidden. An endpoint browser that isn't a Windows browser is recognized as in use only by sessions in the same browser-mcp process.
 
 Tab ownership across sessions is enforced by the opener filter described in the popup-auto-track note above. Practically: each session sees only its own tabs in `list_tabs`, can only `switch_tab` to its own tabs, and `close_session` only closes its own tabs.
 
@@ -814,7 +818,7 @@ There is **NO server-side cap on `wall_ttl_ms` for non-recording sessions**. Sou
 
 **Symptom:** In an attach_cdp session, a download shows in the browser's download list under a GUID name and fails with "Couldn't download - Download error". `wait_for_download` returns `state: "failed"` with `error: "canceled"`. Empty `C:\tmp\playwright-artifacts-*` folders pile up on Windows.
 
-**Cause:** Playwright's `connectOverCDP` sends `Browser.setDownloadBehavior` with `behavior: "allowAndName"` (GUID filenames) and `downloadPath` set to a temp folder it creates on the connecting machine, e.g. `/tmp/playwright-artifacts-XXXX`. A Windows browser driven from WSL reads that as `C:\tmp\playwright-artifacts-XXXX`, creates the folder, and cancels the download with 0 bytes. browser-mcp sends `behavior: "default"` right after connecting, which puts the browser back on its own download settings. The setting belongs to the browser profile, not to one connection, so the symptom comes back when something else connects to the same profile with Playwright defaults: an older browser-mcp, or your own `connectOverCDP` script.
+**Cause:** Playwright's `connectOverCDP` without `noDefaults` sends `Browser.setDownloadBehavior` with `behavior: "allowAndName"` (GUID filenames) and `downloadPath` set to a temp folder it creates on the connecting machine, e.g. `/tmp/playwright-artifacts-XXXX`. A Windows browser driven from WSL reads that as `C:\tmp\playwright-artifacts-XXXX`, creates the folder, and cancels the download with 0 bytes. browser-mcp sends `behavior: "default"` right after connecting, which puts the browser back on its own download settings. The setting belongs to the browser profile, not to one connection, so the symptom comes back when something else connects to the same profile with Playwright defaults: an older browser-mcp, or your own `connectOverCDP` script.
 
 **Fix:**
 1. Update every browser-mcp server that attaches to that profile.

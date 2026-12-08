@@ -94,7 +94,8 @@ JSON values work as-is: `--viewports='[{"width":375,"height":812}]'`.
 
 | Tool | Purpose |
 |---|---|
-| `open_session` | Start a persistent browser session. Returns `session_id`. Optional `browser`, `viewport`, `url`, `user_agent`, `locale`, `timezone`, `record_video`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`, `headless`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors`, `has_touch`, `human_behavior`, `download_dir`, `useBrowserStack`, `browserStackOs`, `browserStackOsVersion`, `browserStackDevice`, `browserStackLocal`, `browserStackLocalLog`. |
+| `open_session` | Start a persistent browser session. Returns `session_id`. Optional `browser`, `viewport`, `url`, `user_agent`, `locale`, `timezone`, `record_video`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`, `headless`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors`, `has_touch`, `reduced_motion`, `color_scheme`, `forced_colors`, `contrast`, `human_behavior`, `download_dir`, `useBrowserStack`, `browserStackOs`, `browserStackOsVersion`, `browserStackDevice`, `browserStackLocal`, `browserStackLocalLog`. |
+| `emulate_media` | Set the reduced motion, color scheme, forced colors and contrast preferences every tab of a session reports. See [Media preferences](#media-preferences-emulate_media). |
 | `close_session` | Close a session by id. Returns video paths if recording was on. |
 | `list_sessions` | List open sessions with tabs, TTLs, and next expiry. |
 | `pause_session` | Snapshot a session's storage state (cookies + local/sessionStorage + launch shape) and close it. The returned `snapshot` is opaque JSON the caller persists. For human-in-loop handovers (captcha / MFA solved in a separate headed window). Not supported on `attach_cdp` sessions or while recording video / tracing. |
@@ -115,6 +116,25 @@ every tool that runs a one-shot browser (any tool with `useBrowserStack`), in
 Chromium, Firefox and WebKit, and `pause_session` keeps it. It sets up a new
 browser context, so it's ignored with `session_id` and rejected with
 `attach_cdp`. A real BrowserStack device is already touch and ignores it.
+
+#### Media preferences (`emulate_media`)
+
+`emulate_media({ session_id, reduced_motion, color_scheme, forced_colors,
+contrast })` sets the user preferences a session's tabs report to CSS media
+queries and `matchMedia`: `prefers-reduced-motion`, `prefers-color-scheme`,
+`forced-colors` and `prefers-contrast`. The settings apply to every tab of the
+session, including tabs it opens later, and last until it closes. A popup gets
+them right after it opens. `open_session` takes the same four options and
+applies them before the first page loads, and `pause_session` keeps them. An
+omitted feature keeps its setting. `null` goes back to the default: light,
+no-preference and none in a Playwright session, or the browser's own setting
+with `attach_cdp`. CSS updates at once, but a script that read `matchMedia`
+while the page loaded sees the change only after a reload. A tab with a
+dialog waiting gets the settings once the dialog is answered, and the result
+lists it in `applies_after_dialog`. It works in Chromium, Firefox and WebKit
+and with `attach_cdp`, and closing an `attach_cdp` session stops the
+emulation on tabs that stay open. The CSS media type (`print`) isn't offered, because Chromium drops it on the next
+navigation in browser-mcp's sessions; `save_pdf` renders print styles.
 
 #### Sessions + video
 
@@ -159,7 +179,18 @@ WSL, attached Windows browsers are naturally headed),
 default browser-mcp closes restored tabs on attach so the agent isn't
 greeted by tabs from a prior run). Tabs are never closed on a browser
 that other active sessions use, in this or another browser-mcp process;
-the new session gets its own tab instead.
+the new session gets its own tab instead. For an endpoint browser that
+isn't a Windows browser, only sessions in the same browser-mcp process are
+recognized.
+
+**The browser keeps its own settings.** browser-mcp connects with
+Playwright's `noDefaults`, so attaching changes nothing on the browser's
+tabs: `prefers-color-scheme`, `prefers-reduced-motion`, `forced-colors` and
+`prefers-contrast` keep the browser's and the OS's values, and so do the
+user's own tabs and other sessions' tabs. Without it, Playwright set light
+/ no-preference on every tab for as long as browser-mcp stayed connected.
+The session's own tabs act focused (`document.hasFocus()`, focus events)
+even while the window is hidden, and `emulate_media` changes only them.
 
 **Translate popup suppression.** Auto-generated temp profiles get
 `--disable-features=Translate,TranslateUI` AND a pre-seeded
@@ -217,12 +248,14 @@ opener; not auto-claimed by any session). See § Multi-server in
 path but not live-validated — per-product FRE dialogs or default-browser
 prompts may surface that aren't documented yet.
 
-**Downloads.** On connect, Playwright points the browser's downloads at a
-temp folder on the machine running browser-mcp. A Windows browser driven
-from WSL can't write to that Linux path, so every download failed with
-"Couldn't download". attach_cdp sessions switch the browser back to its own
-download settings, so files land in its Downloads folder under their real
-names. See [§ Downloads](#downloads-session-scoped).
+**Downloads.** Files land in the browser's Downloads folder under their
+real names. Older browser-mcp versions let Playwright point the browser's
+downloads at a temp folder on the machine running browser-mcp, which a
+Windows browser driven from WSL can't write to, so every download failed
+with "Couldn't download"; attach_cdp sessions set the browser's own
+download settings again in case such a version changed them. A download
+belongs to the session whose tab started it. See
+[§ Downloads](#downloads-session-scoped).
 
 **Limits.** Chromium-channel only (no Firefox / WebKit). Cannot combine
 with `record_video`.
