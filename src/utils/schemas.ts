@@ -4,12 +4,20 @@ import { z } from "zod";
 // tools (src/plugins/*/index.ts). Keeping them in one place keeps the
 // `actions[]` surface + `use` param identical across every entry point.
 
-// The optional/timeout semantics are described once on the `actions` array
-// (actionsDesc) instead of on every action variant.
+// Every action and its fields are listed here in prose; the JSON schema
+// clients see is one loose object per step (see actionSchema).
 export const actionsDesc =
-  "Steps run on the page after load. optional: skip the step if it fails (e.g. element missing). " +
-  "timeout (ms): if set, a failing step stops the remaining steps and the tool returns its result plus the error; " +
-  "if unset, a failure aborts the tool. Default timeout 5000 when optional, else 30000. " +
+  "Steps run on the page after load, in order. Each step is {action, ...fields}: " +
+  "click/hover {selector, force? (skip actionability checks)}, type {selector, text}, select {selector, value}, " +
+  "scroll_to {selector}, wait_for_selector {selector}, wait {ms}, " +
+  "evaluate {script} (runs in an async function and discards the return value, so use evaluate_script to get it), " +
+  "assert_visible/assert_hidden {selector, timeout? (ms, default 3000)}, " +
+  "assert_text {selector, contains | equals} (trimmed textContent), " +
+  "assert_attribute {selector, attribute, equals? | absent?} (neither: the attribute is present), " +
+  "assert_count {selector, equals: number}, or a plugin action (e.g. gutenberg_insert). " +
+  "optional: true skips the step if it fails (e.g. element missing). " +
+  "With timeout (ms) set, a failing step stops the remaining steps and the tool returns its result plus the error. " +
+  "Without it, a failure aborts the tool. Default timeout 5000 when optional, else 30000. " +
   "assert_* steps report pass/fail and never abort.";
 
 export const coreActionSchema = z.discriminatedUnion("action", [
@@ -90,18 +98,22 @@ export const coreActionSchema = z.discriminatedUnion("action", [
   }),
 ]);
 
-// Plugin actions: any object with an "action" string field + arbitrary params.
-// Validated at runtime by the custom action handler.
-export const pluginActionSchema = z
-  .object({
-    action: z.string().describe("Plugin action, e.g. gutenberg_insert"),
-    optional: z.boolean().optional(),
-    timeout: z.number().optional(),
-  })
-  .passthrough();
+const CORE_ACTIONS = new Set<string>(coreActionSchema.options.map((o) => o.shape.action.value));
 
-// Accept core actions OR plugin actions
-export const actionSchema = z.union([coreActionSchema, pluginActionSchema]);
+// Clients see one loose object per step (actionsDesc lists the fields), but a
+// core action is still checked against its own schema before the tool runs.
+// Plugin actions are checked by their handler at run time.
+export const actionSchema = z
+  .object({ action: z.string() })
+  .loose()
+  .superRefine((step, ctx) => {
+    if (!CORE_ACTIONS.has(step.action)) return;
+    const parsed = coreActionSchema.safeParse(step);
+    if (parsed.success) return;
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+    }
+  });
 
 // `use` param shared across every tool. A plugin can register a named mode
 // (e.g. the `wp` plugin registers "wordpress") whose session hooks get
@@ -176,14 +188,5 @@ export const browserStackFields = {
     .optional()
     .describe(
       'Tunnel log file (default $BROWSER_MCP_BROWSERSTACK_LOCAL_LOG, else <$BROWSER_MCP_OUTPUT_DIR or ".browser">/browserstack-local.log). Only applies when this call starts the tunnel.',
-    ),
-};
-
-export const sessionIdField = {
-  session_id: z
-    .string()
-    .optional()
-    .describe(
-      "Attach this call to an existing persistent session opened via open_session. When omitted, the tool launches an ephemeral browser context, runs, and closes it. When provided, the tool reuses the session's page (or the tab named by tab_id if supported), and the context stays open for the next call.",
     ),
 };

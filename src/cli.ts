@@ -8,7 +8,7 @@ import { applyResultPath } from "./utils/result-file.js";
 
 const primitiveDefs = allPrimitives();
 const PRIMITIVE_NAMES = Object.keys(primitiveDefs);
-const STATIC_CORE = ["screenshot", "element_screenshot", "list_modes"] as const;
+const STATIC_CORE = ["multi_screenshot", "element_screenshot", "list_modes"] as const;
 const CORE_TOOLS = [...STATIC_CORE, ...PRIMITIVE_NAMES];
 
 function printUsage(pluginTools: string[] = []): void {
@@ -24,7 +24,7 @@ Usage:
   browser-mcp                      Start as MCP server (stdio)
 
 Core tools:
-  screenshot              Take screenshots of a URL (one-shot, multi-browser/viewport)
+  multi_screenshot        Take screenshots of a URL (one-shot, multi-browser/viewport)
   element_screenshot      Screenshot a specific element
   list_modes              List plugin-provided modes available via --use
 
@@ -33,13 +33,17 @@ Session lifecycle:
   close_session           Close a persistent session. Returns video paths if recorded.
   list_sessions           List open sessions with TTLs and tabs.
 
-Interactive primitives (session_id optional; ephemeral when omitted):
-  navigate                Go to a URL
-  click, type_text, press_key, hover, scroll, drag
-  select_option, check, uncheck, upload_file
-  wait_for_selector, wait_for_url, wait_for_load_state, wait
+Navigation:
+  navigate                Go to a URL (session_id optional; one-shot browser when omitted)
+  wait                    Sleep
 
-Reads:  get_text, get_attribute, get_html, get_url
+Page primitives (session-only):
+  go_back, go_forward, reload
+  click, type_text, press_key, hover, scroll, drag
+  select_option, check, uncheck, upload_file, click_to_upload, drop_to_upload
+  wait_for_selector, wait_for_url, wait_for_load_state
+
+Reads (session-only):  get_text, get_attribute, get_html, get_url
 
 Tabs (session-only):
   open_tab, switch_tab, list_tabs, close_tab
@@ -48,8 +52,8 @@ Cookies + storage (session-only):
   get_cookies, set_cookies, clear_cookies
   get_storage, set_storage, clear_storage
 
-Capture + save:
-  capture, save_pdf, save_html
+Capture + save (session-only):
+  save_pdf, save_html
 
 Dialogs:
   handle_next_dialog
@@ -80,11 +84,11 @@ Plugins:
                         Tools: wp-gutenberg_insert_block, wp-gutenberg_get_blocks, ...
 
 Use plugin-provided modes with --use=<mode>. Example:
-  BROWSER_MCP_PLUGINS=wp browser-mcp screenshot --url=https://site.com/wp-admin/ --use=wordpress
+  BROWSER_MCP_PLUGINS=wp browser-mcp multi_screenshot --url=https://site.com/wp-admin/ --use=wordpress
 
 Examples:
-  browser-mcp screenshot --url=https://example.com
-  browser-mcp screenshot --url=https://example.com --fullPage=true
+  browser-mcp multi_screenshot --url=https://example.com
+  browser-mcp multi_screenshot --url=https://example.com --fullPage=true
   browser-mcp element_screenshot --url=https://example.com --selector=h1
   BROWSER_MCP_PLUGINS=dev browser-mcp evaluate_script --url=https://example.com --script="return document.title"
 `);
@@ -206,7 +210,7 @@ async function runCoreTool(
     return await primitiveDefs[name].handler(params);
   }
   switch (name) {
-    case "screenshot":
+    case "multi_screenshot":
       return await screenshotTool(params as any);
     case "element_screenshot":
       return await elementScreenshotTool(params as any);

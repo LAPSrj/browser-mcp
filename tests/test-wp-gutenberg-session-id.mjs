@@ -143,8 +143,8 @@ console.log("\n=== Test 3: resolveGutenbergSession without session_id, peers pre
   assert(
     typeof resolved.warnings[0] === "string"
       && resolved.warnings[0].includes("session_id")
-      && resolved.warnings[0].includes("ephemeral"),
-    "warning text mentions session_id + ephemeral",
+      && resolved.warnings[0].includes("one-shot browser"),
+    "warning text mentions session_id + one-shot browser",
   );
   await resolved.cleanup();
   assert(calls.closeSession === 1, "closeSession called by cleanup");

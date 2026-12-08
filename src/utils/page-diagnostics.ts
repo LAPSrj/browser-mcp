@@ -8,7 +8,7 @@ export interface PageDiagnostic {
 
 const CHROMIUM_ERROR_HINTS: Record<string, string> = {
   ERR_CERT_AUTHORITY_INVALID:
-    "Self-signed or untrusted certificate. For local dev servers, use HTTP instead of HTTPS, or open a persistent session with ignore_https_errors:true.",
+    "Self-signed or untrusted certificate. For local dev servers, use HTTP instead of HTTPS, or open a session with ignore_https_errors:true.",
   ERR_CERT_COMMON_NAME_INVALID:
     "Certificate hostname mismatch. Verify the URL matches the certificate's domain, or use ignore_https_errors:true.",
   ERR_SSL_PROTOCOL_ERROR:

@@ -136,7 +136,7 @@ export class WpAuth {
       throw new Error(
         `WordPress auto-login is not configured for ${this.config.wpUrl} ` +
         `(${this.envVar("WP_USERNAME")} and ${this.envVar("WP_PASSWORD")} not set). ` +
-        "Either set those env vars, or authenticate manually in a persistent browser session " +
+        "Either set those env vars, or log in manually in a browser session (open_session) " +
         "before calling tools that need an authenticated WP context."
       );
     }

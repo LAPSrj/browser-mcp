@@ -72,7 +72,7 @@ Every core primitive is runnable directly:
 ```bash
 # Ephemeral (spins up a browser, runs one action, shuts down)
 node dist/index.js navigate --url=https://example.com
-node dist/index.js get_text --url=https://example.com --selector=h1
+node dist/index.js element_screenshot --url=https://example.com --selector=h1
 node dist/index.js multi_screenshot --url=https://example.com --fullPage=true
 
 # With a plugin
@@ -101,9 +101,10 @@ JSON values work as-is: `--viewports='[{"width":375,"height":812}]'`.
 | `pause_session` | Snapshot a session's storage state (cookies + local/sessionStorage + launch shape) and close it. The returned `snapshot` is opaque JSON the caller persists. For human-in-loop handovers (captcha / MFA solved in a separate headed window). Not supported on `attach_cdp` sessions or while recording video / tracing. |
 | `resume_session` | Reopen from a `pause_session` snapshot. Returns a NEW `session_id` — the resumed context inherits storage state but is a fresh session. Browser engine locked to the snapshot; per-call overrides for `headless`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`. |
 
-Every interactive primitive accepts an optional `session_id` (plus `tab_id`
-for multi-tab sessions). Without `session_id`, the primitive runs against a
-throwaway ephemeral context.
+Primitives that act on a loaded page (interaction, reads, waits, `reload`,
+`save_pdf`, `save_html`) require `session_id` (plus `tab_id` for multi-tab
+sessions), because they have no `url` to load. `navigate` and the tools that
+take a `url` also run without a session, in a throwaway ephemeral context.
 
 #### Touch devices (`has_touch`)
 
@@ -314,7 +315,11 @@ connection refused, and HTTP 5xx are reported with clear error messages.
 
 `click`, `type_text`, `press_key`, `hover`, `scroll`, `drag`,
 `select_option`, `check`, `uncheck`, `upload_file`, `click_to_upload`,
-`drop_to_upload`.
+`drop_to_upload`. All need `session_id`.
+
+The selector syntax (CSS, `role=`, `text=`, ` >>> ` into iframes) is sent
+once as the server's MCP instructions instead of in every `selector`
+parameter.
 
 `click` returns rich context about what happened: the element's metadata
 (tag, type, role, href, form action/method, disabled state), whether
@@ -387,8 +392,8 @@ string in `/…/flags` form for a regex (e.g. `"/checkout-[0-9]+/i"`).
 
 ### Reads
 
-`get_text`, `get_attribute`, `get_html`, `get_url` — all accept `session_id`
-or run ephemerally. Returned content is the element's visible text,
+`get_text`, `get_attribute`, `get_html`, `get_url` — all need `session_id`.
+Returned content is the element's visible text,
 attribute value, outerHTML, or the current URL + title.
 
 ### Tabs (session-scoped)
@@ -781,6 +786,11 @@ Every ephemeral tool accepts an `actions` array of pre-run steps:
 
 Assertion actions never abort the sequence — they collect pass/fail and
 return a summary alongside the tool's main result.
+
+A core step with a missing or wrong-type field (`click` without `selector`,
+`wait` with a string `ms`) is rejected before the tool launches a browser.
+The tool schema describes each step as `{action, ...fields}` and lists the
+fields in its description, so the schema stays small.
 
 Plugins can register custom action types (e.g. `gutenberg_insert`,
 `gutenberg_set_attribute`).

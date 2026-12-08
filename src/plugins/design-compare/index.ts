@@ -81,7 +81,7 @@ const designComparePlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "design_compare",
       description:
-        "Compare design-spec CSS values with computed styles for many elements in one call (fresh ephemeral browser). " +
+        "Compare design-spec CSS values with computed styles for many elements in one call, in a one-shot browser. " +
         "Normalizes colors (hex/rgb), allows numeric tolerance, checks ::before/::after, gaps, and containment. " +
         "Returns per-property match/mismatch with deltas, each element's bounding box, and a note when a selector matches several elements. " +
         "For a pixel diff as well use design-compare_design_audit.",
@@ -126,9 +126,10 @@ const designComparePlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "design_audit",
       description:
-        "design-compare_design_compare plus a pixel diff of rootSelector against a reference PNG or a reference URL (rendered in the same browser), cross-checked: " +
-        "diff clusters over elements with property mismatches are 'explained', the rest 'unexplained' (or 'excluded' via knownExclusions). " +
-        "The result is often tens of thousands of characters; pass result_path to keep it out of context.",
+        "Run the design-compare_design_compare checks and a pixel diff of rootSelector against a reference PNG or a reference URL " +
+        "(rendered in the same browser), then cross-check them. A diff cluster over an element with property mismatches is 'explained', " +
+        "any other cluster over a knownExclusions element is 'excluded', and the rest are 'unexplained'. " +
+        "The result is often tens of thousands of characters, so pass result_path to keep it out of context.",
       schema: {
         url: z.string().describe(auditUrlDesc),
         referenceImage: z.string().optional().describe("Design PNG path. This or referenceUrl"),
@@ -181,11 +182,14 @@ const designComparePlugin: ScreenshotPlugin = {
         ...browserStackFields,
         coverageManifest: z
           .object({
-            nodeNames: z.array(z.string()).describe("_meta.nodeNames"),
-            propertyCounts: z.record(z.string(), z.number()).describe("_meta.propertyCounts"),
+            nodeNames: z.array(z.string()).describe("Every element name in the design, matched against elements[].name"),
+            propertyCounts: z.record(z.string(), z.number()).describe("Number of CSS properties the design gives each element name"),
           })
           .optional()
-          .describe("resolve_styles _meta; adds element and property coverage stats against the design"),
+          .describe(
+            "The design's full list of elements and their property counts. Adds coverage to the result: how many of those elements " +
+              "and properties this call checks, and which element names it leaves out (unmappedNodes).",
+          ),
         ...useSchemaField,
       },
       handler: async (params) =>

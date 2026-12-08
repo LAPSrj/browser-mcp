@@ -74,12 +74,12 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "console_capture",
       description:
-        "Capture console logs, warnings, errors, and page errors. Only events after this call starts are seen; pass url to capture a fresh load.",
+        "Capture console logs, warnings, errors and page errors. It sees only events after the call starts, so pass url to capture a fresh page load.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
-        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Ephemeral only (default "chromium")'),
+        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
         actions: z.array(actionSchema).optional().describe(actionsDesc + " Runs while capturing."),
         outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
         toFile: z.boolean().optional().describe("Write logs to a file (default false)"),
@@ -98,7 +98,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "dom_snapshot",
       description:
-        "Simplified DOM tree (tags, ids, classes, text) of the page or an element. For specific fields of known elements use dom_query.",
+        "Return a simplified DOM tree (tags, ids, classes, text) of the page or of one element. Use dom_query for specific fields of known elements.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -109,7 +109,7 @@ const devPlugin: ScreenshotPlugin = {
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
         summaryOnly: z.boolean().optional().describe("Return { rootTag, totalNodes, maxDepthReached, truncatedBranches, byTag } instead of the tree (default false)"),
-        profile: z.enum(["walker"]).optional().describe('"walker" sets summaryOnly:true; explicit flags win'),
+        profile: z.enum(["walker"]).optional().describe('"walker" presets short output (summaryOnly:true). Flags you pass yourself override it.'),
         ...useSchemaField,
       },
       handler: async (params) => (await domSnapshotTool(withOptionalUrl(params))) as any,
@@ -119,9 +119,9 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "accessibility_snapshot",
       description:
-        "Accessibility tree: roles, accessible names, values. Good first look at an unknown page; names feed click selectors like " +
-        "`role=button[name=\"Submit\"]`. assertRules runs named a11y checks. For a flat list of clickables with ready selectors use " +
-        "list_interactive_elements; for a full WCAG audit use axe_audit.",
+        "Return the accessibility tree with roles, accessible names and values. Use it first on an unknown page, because its names work " +
+        "in click selectors like `role=button[name=\"Submit\"]`. assertRules runs the named accessibility checks. Use " +
+        "list_interactive_elements for a flat list of clickable elements with ready selectors, and axe_audit for a full WCAG audit.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -154,13 +154,14 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "axe_audit",
       description:
-        "Run an axe-core accessibility audit; returns a summary (counts, impact) plus violations/passes/incomplete/inapplicable. Default rules: WCAG 2.0/2.1 A+AA and best-practice.",
+        "Run an axe-core accessibility audit and return a summary (counts, impact) plus the violations, passes, incomplete and inapplicable results. " +
+        "The default rules are WCAG 2.0/2.1 A and AA, plus best practices.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
-        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Ephemeral only (default "chromium")'),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
@@ -195,7 +196,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "visual_diff",
       description:
-        "Pixel-compare two PNG files; writes a diff image and returns the mismatch %. To capture a live page against a reference use compare_screenshot or compare_element.",
+        "Pixel-compare two PNG files, write a diff image and return the mismatch %. Use compare_screenshot or compare_element to capture a live page and compare it with a reference.",
       schema: {
         imageA: z.string().describe("PNG path"),
         imageB: z.string().describe("PNG path"),
@@ -231,8 +232,8 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "compare_screenshot",
       description:
-        "Screenshot a URL (fresh ephemeral browser) and pixel-compare it with a reference PNG. Viewport width is set to the reference width. " +
-        "Returns match, diff %, and top diff clusters. For one element use compare_element; to find element shifts use align_elements.",
+        "Screenshot a URL in a one-shot browser and pixel-compare it with a reference PNG. The viewport width is set to the reference width. " +
+        "Returns match, diff % and the top diff clusters. Use compare_element for one element, and align_elements to find elements that shifted.",
       schema: {
         url: z.string().describe(urlCaptureDesc),
         referenceImage: z.string().describe("Reference PNG path"),
@@ -252,13 +253,13 @@ const devPlugin: ScreenshotPlugin = {
         endX: z.number().optional().describe("Clip right, px"),
         ignoreImages: z.boolean().optional().describe("Paint <img> as solid blocks, comparing only position/size (default false)"),
         ignoreBackgrounds: z.boolean().optional().describe("Same for CSS background-image elements (default false)"),
-        ignoreAllImages: z.boolean().optional().describe("ignoreImages + ignoreBackgrounds"),
+        ignoreAllImages: z.boolean().optional().describe("Both ignoreImages and ignoreBackgrounds"),
         ignoreText: z.boolean().optional().describe("Mask each text line in position-only mode"),
         ignoreElements: z.array(ignoreElementSchema).optional().describe("Masked at the same coordinates on both images"),
         ignoreRegions: z.array(ignoreRegionSchema).optional().describe("Pixel regions masked on both images"),
         summaryOnly: z.boolean().optional().describe(summaryOnlyCompareDesc),
         clustersTopN: z.number().optional().describe("Default 5"),
-        profile: z.enum(["walker"]).optional().describe('"walker" sets summaryOnly:true, clustersTopN:3; explicit flags win'),
+        profile: z.enum(["walker"]).optional().describe('"walker" presets short output (summaryOnly:true, clustersTopN:3). Flags you pass yourself override it.'),
         ...useSchemaField,
       },
       handler: async (params) => (await compareScreenshotTool(withUrlAndOut(params))) as any,
@@ -287,7 +288,7 @@ const devPlugin: ScreenshotPlugin = {
         delay: z.number().optional().describe("Extra ms before capture (default 0)"),
         ignoreImages: z.boolean().optional().describe("Paint <img> as solid blocks (default false)"),
         ignoreBackgrounds: z.boolean().optional().describe("Paint background-image elements as solid blocks (default false)"),
-        ignoreAllImages: z.boolean().optional().describe("ignoreImages + ignoreBackgrounds"),
+        ignoreAllImages: z.boolean().optional().describe("Both ignoreImages and ignoreBackgrounds"),
         ignoreText: z.boolean().optional().describe("Mask each text line in position-only mode"),
         ignoreElements: z.array(ignoreElementSchema).optional(),
         ignoreRegions: z.array(ignoreRegionSchema).optional().describe("Pixel regions to mask"),
@@ -308,7 +309,7 @@ const devPlugin: ScreenshotPlugin = {
           .describe("Shift the reference crop so this anchor (reference rect, live selector) lines up before diffing"),
         summaryOnly: z.boolean().optional().describe(summaryOnlyCompareDesc),
         clustersTopN: z.number().optional().describe("Default 5"),
-        profile: z.enum(["walker"]).optional().describe('"walker" sets summaryOnly:true, clustersTopN:3; explicit flags win'),
+        profile: z.enum(["walker"]).optional().describe('"walker" presets short output (summaryOnly:true, clustersTopN:3). Flags you pass yourself override it.'),
         ...useSchemaField,
       },
       handler: async (params) => (await compareElementTool(withUrlAndOut(params))) as any,
@@ -331,7 +332,7 @@ const devPlugin: ScreenshotPlugin = {
         uniformityTolerance: z.number().optional().describe("Max px distance between deltas counted as one shared shift (default 2)"),
         minImprovement: z.number().optional().describe("Min score gain 0-1 to classify as translation, else content-change (default 0.005)"),
         applyTransform: z.boolean().optional().describe("Apply the found transforms live and capture an aligned screenshot (default true)"),
-        topClusters: z.number().optional().describe("Diff clusters considered for discovery (default 12)"),
+        topClusters: z.number().optional().describe("How many diff clusters to search for candidates (default 12)"),
         browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Default "chromium"'),
         viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default: the reference image size"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),
@@ -344,12 +345,12 @@ const devPlugin: ScreenshotPlugin = {
         delay: z.number().optional().describe("Extra ms before capture (default 0)"),
         ignoreImages: z.boolean().optional().describe("Paint <img> as solid blocks (default false)"),
         ignoreBackgrounds: z.boolean().optional().describe("Paint background-image elements as solid blocks (default false)"),
-        ignoreAllImages: z.boolean().optional().describe("ignoreImages + ignoreBackgrounds"),
+        ignoreAllImages: z.boolean().optional().describe("Both ignoreImages and ignoreBackgrounds"),
         ignoreText: z.boolean().optional().describe("Mask each text line in position-only mode"),
         ignoreElements: z.array(ignoreElementSchema).optional(),
         ignoreRegions: z.array(ignoreRegionSchema).optional().describe("Pixel regions to mask"),
-        summaryOnly: z.boolean().optional().describe("Summary plus the most significant rows instead of every element (default false)"),
-        profile: z.enum(["walker"]).optional().describe('"walker" sets summaryOnly:true; explicit flags win'),
+        summaryOnly: z.boolean().optional().describe("Return only the count per class and the image paths, without per-element results (default false)"),
+        profile: z.enum(["walker"]).optional().describe('"walker" presets short output (summaryOnly:true, topClusters:5). Flags you pass yourself override it.'),
         ...useSchemaField,
       },
       handler: async (params) => (await alignElementsTool(withUrlAndOut(params))) as any,
@@ -359,7 +360,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "network_log",
       description:
-        "Capture network requests (URL, method, status, content type, duration). Only requests after this call starts are seen; pass url to capture a fresh load.",
+        "Capture network requests (URL, method, status, content type, duration). It sees only requests made after the call starts, so pass url to capture a fresh page load.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -378,7 +379,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "page_metadata",
       description:
-        "Page metadata: title, description, Open Graph and other meta tags, favicon, language, charset.",
+        "Return the page's title, description, Open Graph and other meta tags, favicon, language and charset.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -395,7 +396,8 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "performance_metrics",
       description:
-        "Page performance: load, DOMContentLoaded, FCP, LCP, CLS, TBT, TTFB. With session_id and no url, metrics are from the page's original navigation and may be stale; pass url for fresh ones.",
+        "Measure the page's load, DOMContentLoaded, FCP, LCP, CLS, TBT and TTFB. With session_id and no url, the metrics come from the page's " +
+        "original navigation and may be out of date, so pass url for fresh ones.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -422,9 +424,9 @@ const devPlugin: ScreenshotPlugin = {
         selector: z.string().describe("CSS selector"),
         filter: z.enum(["all", "non-default"]).optional().describe('Default "non-default"'),
         properties: z.array(z.string()).optional().describe("Only these properties; overrides filter"),
-        includeSource: z.boolean().optional().describe("Source file + line per property, Chromium only (default false)"),
+        includeSource: z.boolean().optional().describe("Source file and line per property, Chromium only (default false)"),
         includeInherited: z.boolean().optional().describe("With includeSource, also inherited styles from ancestors (default false)"),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
@@ -437,7 +439,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "evaluate_script",
       description:
-        "Run JS in the page and return the JSON-serialized result. Use last, only for what other tools can't do: fetch() from the page origin, page JS APIs (e.g. wp.data), JS globals, perf entries. " +
+        "Run JS in the page and return the JSON-serialized result. Use last, only for what other tools can't do: fetch() from the page origin, page JS APIs (e.g. wp.data), JS globals, performance entries. " +
         "Use click, not el.click() (untrusted events that React/Vue handlers may ignore); type_text, not setting input.value (skips framework change detection); " +
         "dom_query, accessibility_snapshot, or list_interactive_elements to find elements; wait_for_selector, not sleep loops.",
       schema: {
@@ -445,8 +447,8 @@ const devPlugin: ScreenshotPlugin = {
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
         script: z.string().describe("Body of an async function: `await` works, use `return` to yield a value"),
-        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Ephemeral only (default "chromium")'),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
@@ -478,20 +480,21 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "dom_query",
       description:
-        "Read many elements in one call (rect, text, attributes, computed styles, ...), one query per selector. No match returns found:false; a bad selector adds error:\"SyntaxError…\" without failing the other queries.",
+        "Read many elements in one call (rect, text, attributes, computed styles, ...), one query per selector. A selector with no match returns " +
+        "found:false, and a bad selector adds error:\"SyntaxError…\" without failing the other queries.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
-        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Ephemeral only (default "chromium")'),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         delay: z.number().optional().describe("Extra ms before querying (default 0)"),
         queries: z.array(domQuerySchema).describe("Must not be empty"),
-        profile: z.enum(["walker"]).optional().describe('"walker" defaults fields to ["rect","tag","id","classes","text"]; per-query fields win'),
+        profile: z.enum(["walker"]).optional().describe('"walker" sets the default fields to ["rect","tag","id","classes","text"]. Fields set in a query override it.'),
         ...useSchemaField,
       },
       handler: async (params) => (await domQueryTool({
@@ -504,7 +507,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "hit_test",
       description:
-        "Which element would receive a real tap/click at a point (an element's center, or x/y)? Returns the z-ordered element stack there and a verdict: " +
+        "Report which element a real tap or click would reach at a point (an element's center, or x/y). Returns the z-ordered element stack there and a verdict: " +
         "reachesTarget, coveredBy (an overlay on top), tapWouldHitFileInput (plus expect.reachesExpected with expect_selector). Checks whether a control is really clickable, e.g. a file input hidden under its button. " +
         "Works on real iOS devices, where click_to_upload can't. When the point lands on an iframe, `frames` follows it inside and " +
         "reports what is on top there, with the frame's selector prefix.",
@@ -512,8 +515,8 @@ const devPlugin: ScreenshotPlugin = {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
-        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Ephemeral only (default "chromium")'),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         selector: z.string().optional().describe(
           "Element whose center is tested (and the expected target by default). Give this or x and y. CSS, or an iframe selector with ` >>> `.",
         ),
@@ -538,8 +541,8 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "style_check",
       description:
-        "Assert one element's computed CSS against expected values; returns pass/fail with the actual value of each mismatch. " +
-        "Values must be in computed form (`rgb(0, 0, 0)` not `#000`, `16px` not `1rem`); computed_styles shows the format.",
+        "Assert one element's computed CSS against expected values and return pass/fail with the actual value of each mismatch. " +
+        "Values must be in computed form (`rgb(0, 0, 0)` not `#000`, `16px` not `1rem`), as computed_styles shows them.",
       schema: {
         url: z.string().optional().describe(urlOptionalDesc),
         session_id: z.string().optional().describe(sessionIdDesc),
@@ -551,7 +554,7 @@ const devPlugin: ScreenshotPlugin = {
         tolerance_px: z.number().optional().describe(
           "px tolerance for numeric values (default 0); units must still match. Colors and keywords compare exactly.",
         ),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
@@ -567,7 +570,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "trace_start",
       description:
-        "Start Playwright tracing (actions, DOM snapshots, network, console) on a session; one trace per session. Save it with trace_stop.",
+        "Start Playwright tracing (actions, DOM snapshots, network, console) on a session. A session can record one trace at a time. Save it with trace_stop.",
       schema: {
         session_id: z.string(),
         screenshots: z.boolean().optional().describe("Default true"),
@@ -593,7 +596,7 @@ const devPlugin: ScreenshotPlugin = {
     ctx.registerTool({
       name: "trace_stop",
       description:
-        "Stop tracing and save trace.zip; returns its path (open with `npx playwright show-trace <file>`).",
+        "Stop tracing, save trace.zip and return its path. Open it with `npx playwright show-trace <file>`.",
       schema: {
         session_id: z.string(),
         output_path: z.string().optional().describe("Default <output_dir>/trace-<timestamp>.zip"),
@@ -641,7 +644,7 @@ const devPlugin: ScreenshotPlugin = {
         actions: z.array(actionSchema).optional().describe(actionsDesc),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
+        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         ...useSchemaField,
       },
       handler: async (params) => (await listInteractiveElementsTool(withOptionalUrl(params))) as any,

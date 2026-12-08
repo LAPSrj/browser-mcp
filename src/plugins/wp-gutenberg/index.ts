@@ -76,7 +76,7 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
     // flows (clear → block_html → check) share editor state instead of each
     // tool re-navigating from scratch.
     const sessionIdSchema = z.string().optional().describe(
-      "open_session id; runs on its active page. Omit for a one-call ephemeral session. " +
+      "open_session id. The tool runs on the session's active page. Omit it to run in a one-shot browser. " +
       "A tool that visits the frontend brings the page back to the editor, in the rendering mode it had, before returning.",
     );
 

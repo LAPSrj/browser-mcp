@@ -80,6 +80,16 @@ async function withPage<T>(
   }
 }
 
+// For tools that act on a page that's already loaded: without a session they
+// would only see a blank page.
+async function withSessionPage<T>(
+  params: { session_id?: string; tab_id?: string },
+  fn: (page: Page, ctx: BrowserContext) => Promise<T>,
+): Promise<T> {
+  if (!params.session_id) throw new Error("session_id is required. Open a session with open_session first.");
+  return withPage(params, fn);
+}
+
 const ok = (text: string) => ({ content: [{ type: "text" as const, text }] });
 const json = (obj: unknown) => ok(JSON.stringify(obj, null, 2));
 const err = (text: string) => ({
@@ -95,27 +105,33 @@ const targetField = {
   session_id: z
     .string()
     .optional()
-    .describe("open_session id. Omit for a one-shot ephemeral browser."),
+    .describe("open_session id. Omit it to run in a one-shot browser."),
   tab_id: z.string().optional().describe("Session tab (default: active)"),
   browser: z
     .enum(["chromium", "firefox", "webkit"])
     .optional()
-    .describe('Ephemeral only (default "chromium")'),
-  viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Ephemeral only (default 1280x720)"),
-  useBrowserStack: z.boolean().optional().describe("Ephemeral only (default false)"),
+    .describe('One-shot browser only (default "chromium")'),
+  viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
+  useBrowserStack: z.boolean().optional().describe("One-shot browser only (default false)"),
   ...browserStackFields,
 };
 
+/** Sent once as the server's MCP instructions instead of in every selector parameter. */
+export const SELECTOR_SYNTAX =
+  "CSS (`#id`, `nav > a`), Playwright role (`role=button[name=\"Submit\"]`, preferred: survives class and layout changes), " +
+  "text (`text=\"Save\"` exact, `text=Save` substring, which break when the page language changes), or `button:has-text(\"Save\")`. " +
+  "Avoid build-hashed classes like `.css-1g2hf83`. " +
+  "Pierce iframes, cross-origin too, with ` >>> `: `iframe[src*=\"chat\"] >>> #send` (nestable), or by frame URL when CSS " +
+  "can't reach the iframe (closed shadow root): `frame-url=challenges.cloudflare.com >>> input`. " +
+  "A plain selector that matches nothing on the page is also looked up inside iframes. " +
+  "list_interactive_elements returns iframe contents with these prefixes.";
+
 const selectorField = {
-  selector: z.string().describe(
-    "CSS (`#id`, `nav > a`), Playwright role (`role=button[name=\"Submit\"]`, preferred: survives class and layout changes), " +
-    "text (`text=\"Save\"` exact, `text=Save` substring; breaks across locales), or `button:has-text(\"Save\")`. " +
-    "Avoid build-hashed classes like `.css-1g2hf83`. " +
-    "Pierce iframes, cross-origin too, with ` >>> `: `iframe[src*=\"chat\"] >>> #send` (nestable), or by frame URL when CSS " +
-    "can't reach the iframe (closed shadow root): `frame-url=challenges.cloudflare.com >>> input`. " +
-    "A plain selector that matches nothing on the page is also looked up inside iframes. " +
-    "list_interactive_elements returns iframe contents with these prefixes.",
-  ),
+  selector: z.string().describe("CSS, role=, text= or >>> into iframes; full syntax in the server instructions"),
+};
+const sessionTargetField = {
+  session_id: z.string().describe("open_session id"),
+  tab_id: z.string().optional().describe("Session tab (default: active)"),
 };
 const timeoutField = {
   timeout: z.number().optional().describe("ms (default 30000)"),
@@ -138,7 +154,7 @@ function mediaFields(nullable: boolean) {
     Object.entries(mediaEnums).map(([k, e]) => [
       k,
       (nullable ? e.nullable() : e).optional().describe(
-        mediaFeatureNames[k as keyof typeof mediaEnums] + (nullable ? "" : ". Change later with emulate_media"),
+        mediaFeatureNames[k as keyof typeof mediaEnums] + (nullable ? "" : ". emulate_media can set it later"),
       ),
     ]),
   );
@@ -154,10 +170,10 @@ const DOWNLOAD_DIR_FORMS =
 export const sessionPrimitives: Record<string, PrimitiveDef> = {
   open_session: {
     description:
-      "Open a persistent browser session; returns a session_id that other tools accept. " +
-      "Closes after idle_ttl_ms without a tool call, at wall_ttl_ms, or when the server exits. " +
-      "Default launches Playwright; attach_cdp drives a Chromium-channel browser (edge/chrome) instead, " +
-      "with user_data_dir for a real profile; useBrowserStack runs it on BrowserStack.",
+      "Open a browser session and return a session_id that other tools accept. " +
+      "It closes after idle_ttl_ms without a tool call, at wall_ttl_ms, or when the server exits. " +
+      "By default it launches Playwright. attach_cdp drives a Chromium-channel browser (edge/chrome) instead, " +
+      "with user_data_dir for a real profile, and useBrowserStack runs it on BrowserStack.",
     schema: {
       browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Default "chromium"'),
       viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default {width:1280,height:720}"),
@@ -220,7 +236,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
         "Act like a person, for sites that check for bots (e.g. Cloudflare): the mouse moves along varied curves to a random point in the element, " +
           "clicks are held 50-150 ms, scrolling uses the mouse wheel, type_text clicks into the field and types key by key " +
           `(text over ${LONG_TEXT} chars is pasted with Ctrl+V), and select_option opens the dropdown and picks with the arrow keys. ` +
-          "Slower: about 0.3-0.5 s per click, 5 s per 50 typed chars. Default true with attach_cdp, false otherwise.",
+          "It's slower, at about 0.3-0.5 s per click and 5 s per 50 typed chars. Default true with attach_cdp, false otherwise.",
       ),
       ignore_https_errors: z.preprocess(
         (v) => (v === "true" ? true : v === "false" ? false : v),
@@ -247,7 +263,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
 
   close_session: {
     description:
-      "Close a session; returns any video paths. On a shared attach_cdp browser, the browser stays up until the last attached server closes.",
+      "Close a session and return any video paths. On a shared attach_cdp browser, the browser stays up until the last attached server closes.",
     schema: {
       session_id: z.string(),
     },
@@ -257,7 +273,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
   close_browser: {
     description:
       "Kill an attach_cdp browser process tree. Refuses while other browser-mcp servers are attached unless force:true. " +
-      "For recovery from a stuck browser; use close_session normally.",
+      "Use it to recover from a stuck browser, and close_session otherwise.",
     schema: {
       session_id: z.string().describe("Any attach_cdp session on that browser"),
       force: z.preprocess(
@@ -272,8 +288,9 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
 
   browser_status: {
     description:
-      "Read-only state of a shared attach_cdp browser, for debugging multi-agent setups: ports, root pid, attached sessions, " +
-      "how this server attached (spawn/existing), own and orphan tab counts, peer count. Other sessions get is_attach_cdp:false + own_tabs_count.",
+      "Return the state of a shared attach_cdp browser without changing it, for debugging multi-agent setups: ports, root pid, " +
+      "attached sessions, how this server attached (spawn/existing), own and orphan tab counts, peer count. " +
+      "Other sessions get is_attach_cdp:false and own_tabs_count.",
     schema: {
       session_id: z.string(),
     },
@@ -284,7 +301,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
     description:
       "Show or hide an attach_cdp browser's window (Windows). It starts hidden (no taskbar button, not in Alt+Tab) and " +
       "every tool works while hidden. show brings it to the front with focus, on the session's active tab, e.g. for the user to log in, solve " +
-      "MFA or a captcha, or answer a prompt; hide it again when they're done. Affects every session on that browser.",
+      "MFA or a captcha, or answer a prompt. Hide it again when they're done. Affects every session on that browser.",
     schema: {
       session_id: z.string(),
       state: z.enum(["show", "hide"]),
@@ -298,10 +315,10 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
   emulate_media: {
     description:
       "Set the user preferences a session's tabs report to CSS media queries and matchMedia: reduced motion, color scheme, " +
-      "forced colors and contrast. Applies to every tab of the session, including tabs opened later, until it closes; " +
+      "forced colors and contrast. Applies to every tab of the session, including tabs opened later, until the session closes. " +
       "open_session takes the same options. An omitted feature keeps its setting. null goes back to the default: light, " +
-      "no-preference and none, or with attach_cdp the browser's own setting. CSS updates at once; reload to rerun scripts that " +
-      "read matchMedia only while loading. A popup gets the settings right after it opens. A tab with a dialog waiting gets " +
+      "no-preference and none, or with attach_cdp the browser's own setting. CSS updates at once, but scripts that read " +
+      "matchMedia only while loading need a reload. A popup gets the settings right after it opens. A tab with a dialog waiting gets " +
       "them once it's answered (listed in applies_after_dialog). Returns the session's settings.",
     schema: {
       session_id: z.string(),
@@ -337,7 +354,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
     description:
       "Save a session's cookies, localStorage, sessionStorage, and active-tab URL as a `snapshot`, then close it. " +
       "Pass the snapshot to resume_session later (e.g. after a human solves a captcha). Not for attach_cdp sessions. " +
-      "Lost: in-page JS state, scroll, unsaved form input, other tabs.",
+      "The snapshot doesn't keep in-page JS state, the scroll position, unsaved form input or other tabs.",
     schema: {
       session_id: z.string(),
     },
@@ -381,7 +398,7 @@ const waitUntilEnum = z
 
 export const navigationPrimitives: Record<string, PrimitiveDef> = {
   navigate: {
-    description: "Navigate to a URL; returns url, status, title. Errors with diagnostics if the page can't load (TLS, DNS, refused, HTTP 5xx).",
+    description: "Navigate to a URL and return its url, status and title. If the page can't load (TLS, DNS, refused, HTTP 5xx), the result says why.",
     schema: {
       url: z.string().describe("Absolute URL"),
       wait_until: waitUntilEnum,
@@ -390,7 +407,7 @@ export const navigationPrimitives: Record<string, PrimitiveDef> = {
       ...useSchemaField,
     },
     handler: async (p) => {
-      return withPage(p, async (page) => {
+      return withPage(p,async (page) => {
         let status: number | null = null;
         let gotoError: string | undefined;
 
@@ -435,7 +452,7 @@ export const navigationPrimitives: Record<string, PrimitiveDef> = {
       tab_id: z.string().optional(),
       wait_until: waitUntilEnum,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const resp = await page.goBack({ waitUntil: p.wait_until ?? "load" });
       return json({ url: page.url(), status: resp?.status() ?? null });
     }),
@@ -448,7 +465,7 @@ export const navigationPrimitives: Record<string, PrimitiveDef> = {
       tab_id: z.string().optional(),
       wait_until: waitUntilEnum,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const resp = await page.goForward({ waitUntil: p.wait_until ?? "load" });
       return json({ url: page.url(), status: resp?.status() ?? null });
     }),
@@ -457,10 +474,10 @@ export const navigationPrimitives: Record<string, PrimitiveDef> = {
   reload: {
     description: "Reload the current page.",
     schema: {
-      ...targetField,
+      ...sessionTargetField,
       wait_until: waitUntilEnum,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const resp = await page.reload({ waitUntil: p.wait_until ?? "load" });
       return json({ url: page.url(), status: resp?.status() ?? null });
     }),
@@ -489,10 +506,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
           "either way (at least 50 ms). Default: no hold, or 50-150 ms with human_behavior.",
       ),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
 
       const elementInfo = await locator.first().evaluate((el) => {
@@ -578,10 +594,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       clear: z.boolean().optional().describe("Replace the value (default true); false types key by key without clearing"),
       press_enter: z.boolean().optional().describe("Default false"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       await typeText(locator, selector, p.text, {
         clear: p.clear,
@@ -595,7 +610,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
   press_key: {
     description:
       "Press a key or combo, or a sequence of them, on the focused element (or on selector first if given). " +
-      "Returns the focused element after each key, so a keyboard walk needs no extra calls.",
+      "Returns the focused element after each key, so checking keyboard navigation takes one call.",
     schema: {
       key: z.string().optional().describe("e.g. \"Enter\", \"Escape\", \"Control+A\", \"Shift+Tab\", \"ArrowDown\". This or keys"),
       keys: z.array(z.string()).optional().describe(
@@ -603,14 +618,13 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       ),
       selector: z.string().optional().describe("Focus this element and press the first key on it; the rest go to whatever has focus then"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
     handler: async (p) => {
       if ((p.key === undefined) === (p.keys === undefined)) return err("press_key needs exactly one of key or keys.");
       const keys: string[] = p.keys ?? [p.key];
       if (keys.length === 0) return err("keys is empty.");
-      return withPage(p, async (page) => {
+      return withSessionPage(p,async (page) => {
         const lines: string[] = [];
         const target = p.selector ? await locate(page, p.selector) : undefined;
         await pressKeys(
@@ -631,10 +645,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       ...selectorField,
       force: z.boolean().optional().describe("Skip actionability checks"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       await pointerActionFailingFastWhenCovered(locator, "hover", selector, {
         force: p.force,
@@ -653,10 +666,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       x: z.number().optional().describe("Horizontal delta, px"),
       y: z.number().optional().describe("Vertical delta, px"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       if (p.selector) {
         const { locator, selector } = await locate(page, p.selector);
         await scrollIntoView(locator, p.timeout);
@@ -677,10 +689,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       from_selector: z.string(),
       to_selector: z.string(),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const from = await locate(page, p.from_selector);
       const to = await locate(page, p.to_selector);
       await drag(from.locator, to.locator, p.timeout);
@@ -699,10 +710,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       label: z.string().optional().describe("Visible label"),
       index: z.number().optional().describe("0-based"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const opts: any = {};
       if (p.value !== undefined) opts.value = p.value;
       if (p.label !== undefined) opts.label = p.label;
@@ -715,8 +725,8 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
 
   check: {
     description: "Check a checkbox or radio button. No-op if already checked.",
-    schema: { ...selectorField, ...timeoutField, ...targetField, ...useSchemaField },
-    handler: async (p) => withPage(p, async (page) => {
+    schema: { ...selectorField, ...timeoutField, ...sessionTargetField },
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       await setChecked(locator, selector, true, p.timeout);
       return ok(`Checked ${p.selector}${frameNote(p.selector, selector)}`);
@@ -725,8 +735,8 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
 
   uncheck: {
     description: "Uncheck a checkbox. No-op if already unchecked.",
-    schema: { ...selectorField, ...timeoutField, ...targetField, ...useSchemaField },
-    handler: async (p) => withPage(p, async (page) => {
+    schema: { ...selectorField, ...timeoutField, ...sessionTargetField },
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       await setChecked(locator, selector, false, p.timeout);
       return ok(`Unchecked ${p.selector}${frameNote(p.selector, selector)}`);
@@ -739,10 +749,9 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       ...selectorField,
       paths: z.array(z.string()).describe("Absolute file paths"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       await locator.setInputFiles(p.paths, { timeout: p.timeout });
       return ok(`Uploaded ${p.paths.length} file(s) to ${p.selector}${frameNote(p.selector, selector)}`);
@@ -752,16 +761,15 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
   click_to_upload: {
     description:
       "Upload via a real click that opens the native file chooser, then set the files on it. " +
-      "Use when a button or label opens the picker (hidden/synthetic input, e.g. plupload) or the site needs a user-activated click; " +
-      "upload_file never clicks. Desktop browsers only: fails on real iOS devices (use upload_file there).",
+      "Use it when a button or label opens the picker (hidden/synthetic input, e.g. plupload) or the site needs a user-activated click, " +
+      "because upload_file never clicks. It works only on desktop browsers and fails on real iOS devices, where upload_file works.",
     schema: {
       trigger_selector: z.string().describe(
         "Element to click to open the chooser, usually the visible Upload button or label",
       ),
       paths: z.array(z.string()).describe("Absolute file paths"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
     handler: async (p) => {
       // Fast-fail on real BrowserStack devices: real iOS Safari never surfaces
@@ -773,7 +781,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
             "Use upload_file to inject the file directly, hit_test to verify the control is tappable, or perform a manual tap in BrowserStack Live.",
         );
       }
-      return withPage(p, async (page) => {
+      return withSessionPage(p,async (page) => {
         const timeout = p.timeout ?? 30000;
         const { locator, selector } = await locate(page, p.trigger_selector);
         // Arm the chooser listener and click in one shot — the Playwright-
@@ -796,15 +804,15 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
   drop_to_upload: {
     description:
       "Upload by dispatching dragenter/dragover/drop with real File objects on a dropzone (dropzone.js, react-dropzone). " +
-      "Use when there is no input for upload_file and no chooser button for click_to_upload. Desktop only; on real mobile devices use upload_file.",
+      "Use it when there is no input for upload_file and no chooser button for click_to_upload. It works only on desktop browsers, " +
+      "so use upload_file on real mobile devices.",
     schema: {
       target_selector: z.string().describe("Dropzone element"),
       paths: z.array(z.string()).describe("Absolute file paths"),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const timeout = p.timeout ?? 30000;
       // Read files host-side and pass name+mime+base64 into the page, where we
       // reconstruct File objects (the page can't read the local filesystem).
@@ -890,10 +898,9 @@ export const waitPrimitives: Record<string, PrimitiveDef> = {
       ...selectorField,
       state: z.enum(["attached", "detached", "visible", "hidden"]).optional().describe('Default "visible"'),
       ...timeoutField,
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       // For appearing states, keep checking the iframes too while waiting, so
       // content that loads late inside one is found.
       const appearing = p.state === undefined || p.state === "visible" || p.state === "attached";
@@ -916,7 +923,7 @@ export const waitPrimitives: Record<string, PrimitiveDef> = {
       session_id: z.string(),
       tab_id: z.string().optional(),
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const match = p.url_pattern.match(/^\/(.*)\/([gimsuy]*)$/);
       const matcher: string | RegExp = match ? new RegExp(match[1], match[2]) : p.url_pattern;
       await page.waitForURL(matcher as any, { timeout: p.timeout });
@@ -932,7 +939,7 @@ export const waitPrimitives: Record<string, PrimitiveDef> = {
       session_id: z.string(),
       tab_id: z.string().optional(),
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       await page.waitForLoadState(p.state, { timeout: p.timeout });
       return ok(`Reached load state: ${p.state}`);
     }),
@@ -959,10 +966,9 @@ export const readPrimitives: Record<string, PrimitiveDef> = {
     description: "Return the visible text (innerText) of the first match, or the page body.",
     schema: {
       selector: z.string().optional().describe('Same syntax as click (default "body")'),
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const sel = p.selector ?? "body";
       const { locator } = await locate(page, sel);
       const text = await locator.first().innerText();
@@ -975,10 +981,9 @@ export const readPrimitives: Record<string, PrimitiveDef> = {
     schema: {
       ...selectorField,
       attribute: z.string(),
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const { locator, selector } = await locate(page, p.selector);
       const val = await locator.first().getAttribute(p.attribute);
       return json({
@@ -994,10 +999,9 @@ export const readPrimitives: Record<string, PrimitiveDef> = {
     description: "Return an element's outerHTML, or the whole document without selector.",
     schema: {
       selector: z.string().optional().describe("Same syntax as click"),
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       if (p.selector) {
         const { locator } = await locate(page, p.selector);
         const html = await locator.first().evaluate((el) => el.outerHTML);
@@ -1051,7 +1055,7 @@ export const tabPrimitives: Record<string, PrimitiveDef> = {
   list_tabs: {
     description:
       "List a session's tabs (url, active). Each has owner \"self\" (with a tab_id) or \"orphan\" " +
-      "(no tab_id; claim_tab it first).",
+      "(no tab_id, so claim_tab it first).",
     schema: {
       session_id: z.string(),
       include_other_agents: z.preprocess(
@@ -1095,7 +1099,7 @@ export const tabPrimitives: Record<string, PrimitiveDef> = {
   },
 
   close_tab: {
-    description: "Close a session tab. The last tab can't be closed; close the session instead.",
+    description: "Close a session tab. The last tab can't be closed, so close the session instead.",
     schema: {
       session_id: z.string(),
       tab_id: z.string(),
@@ -1234,8 +1238,8 @@ export const cookiePrimitives: Record<string, PrimitiveDef> = {
 export const capturePrimitives: Record<string, PrimitiveDef> = {
   screenshot: {
     description:
-      "PNG screenshot of a session tab (viewport, full page, or one element); writes a file and returns its path, url, title. " +
-      "Without a session use multi_screenshot or element_screenshot.",
+      "Save a PNG screenshot of a session tab (viewport, full page or one element) and return its path, url and title. " +
+      "Use multi_screenshot or element_screenshot without a session.",
     schema: {
       session_id: z.string(),
       tab_id: z.string().optional(),
@@ -1288,17 +1292,16 @@ async function ensureOutput(filePath: string): Promise<void> {
 export const savePrimitives: Record<string, PrimitiveDef> = {
   save_pdf: {
     description:
-      "Save the page as a PDF file; returns its path. Chromium only.",
+      "Save the page as a PDF file and return its path. Chromium only.",
     schema: {
       output_path: z.string().optional().describe("Default <output_dir>/page-<timestamp>.pdf"),
       output_dir: z.string().optional().describe('Base for a relative output_path (default $BROWSER_MCP_OUTPUT_DIR, else ".browser")'),
       format: z.string().optional().describe('Paper format, e.g. "A4" (default "Letter")'),
       landscape: z.boolean().optional(),
       print_background: z.boolean().optional().describe("Default true"),
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const outputDir = p.output_dir ?? ".browser";
       const filePath = p.output_path
         ? (path.isAbsolute(p.output_path) ? p.output_path : path.join(outputDir, p.output_path))
@@ -1319,14 +1322,13 @@ export const savePrimitives: Record<string, PrimitiveDef> = {
   },
 
   save_html: {
-    description: "Save the page's full HTML to a file; returns path and bytes. To read HTML inline use get_html.",
+    description: "Save the page's full HTML to a file and return its path and size in bytes. Use get_html to read HTML inline.",
     schema: {
       output_path: z.string().optional().describe("Default <output_dir>/page-<timestamp>.html"),
       output_dir: z.string().optional().describe('Base for a relative output_path (default $BROWSER_MCP_OUTPUT_DIR, else ".browser")'),
-      ...targetField,
-      ...useSchemaField,
+      ...sessionTargetField,
     },
-    handler: async (p) => withPage(p, async (page) => {
+    handler: async (p) => withSessionPage(p,async (page) => {
       const outputDir = p.output_dir ?? ".browser";
       const filePath = p.output_path
         ? (path.isAbsolute(p.output_path) ? p.output_path : path.join(outputDir, p.output_path))
@@ -1347,7 +1349,7 @@ export const dialogPrimitives: Record<string, PrimitiveDef> = {
   list_prompts: {
     description:
       "List the session's prompts waiting for an answer: alert/confirm/prompt/beforeunload dialogs, permission requests " +
-      "(camera, microphone, geolocation, notifications, clipboard read, ...; Chromium only) and HTTP logins (Chromium only). " +
+      "(camera, microphone, geolocation, notifications, clipboard read and others, Chromium only) and HTTP logins (Chromium only). " +
       "Each waits until respond_prompt answers it. Tool results on the session also list them.",
     schema: {
       session_id: z.string(),
@@ -1360,10 +1362,10 @@ export const dialogPrimitives: Record<string, PrimitiveDef> = {
 
   respond_prompt: {
     description:
-      "Answer a waiting prompt from list_prompts. Dialog: accept (with text for prompt()) or dismiss. " +
-      "Permission: accept grants it to that origin and the page's call goes ahead; dismiss rejects only that call. " +
+      "Answer a waiting prompt from list_prompts. For a dialog, accept (with text for prompt()) or dismiss. " +
+      "For a permission request, accept grants it to that origin and the page's call goes ahead, and dismiss rejects only that call. " +
       "Neither is saved in the profile, so a later session asks again. " +
-      "HTTP login: accept with username + password, or dismiss to cancel (the page gets the 401).",
+      "For an HTTP login, accept with username and password, or dismiss to cancel (the page gets the 401).",
     schema: {
       session_id: z.string(),
       prompt_id: z.string().describe('From list_prompts, e.g. "p1"'),
@@ -1413,9 +1415,9 @@ export const downloadPrimitives: Record<string, PrimitiveDef> = {
   wait_for_download: {
     description:
       "Wait for a session download to finish and return where it was saved. Returns the oldest download not yet returned " +
-      "(an already finished one comes back at once), so call it after the click that starts it. `path` is openable by this " +
-      "server (on WSL, C:\\... becomes /mnt/c/...; original in `browser_path`). Still running at timeout: state \"in_progress\", " +
-      "and the next call waits again. If an attach_cdp profile asks where to save, the download waits on its Save dialog.",
+      "(an already finished one comes back at once), so call it after the click that starts it. `path` is a path this server " +
+      "can open (on WSL, C:\\... becomes /mnt/c/..., and the original is in `browser_path`). If the download is still running at " +
+      "the timeout, the result has state \"in_progress\" and the next call waits again. If an attach_cdp profile asks where to save, the download waits on its Save dialog.",
     schema: {
       session_id: z.string(),
       timeout: z.number().optional().describe(
@@ -1485,7 +1487,7 @@ export const watchPrimitives: Record<string, PrimitiveDef> = {
       "Running the command starts the watcher again if it isn't running (after a crash or reboot), prints the events since the last run " +
       "as JSON lines (including what changed while it was down), and ends with VERDICT: EVENTS | NONE | TIMEOUT | ENDED | ERROR. " +
       "Add --wait to wait for the next event (run it as a background command), or --follow to keep printing. " +
-      "attach_cdp sessions need user_data_dir; Playwright sessions have their cookies saved with the watch.",
+      "attach_cdp sessions need user_data_dir. Playwright sessions have their cookies saved with the watch.",
     schema: {
       session_id: z.string(),
       tab_id: z.string().optional().describe("Tab to watch (default: active). The watcher loads its current URL."),

@@ -17,12 +17,12 @@ export const WP_CONFIG_SCHEMA: PluginConfigSchema = {
   wpUsername: {
     envVar: "WP_USERNAME",
     required: false,
-    description: "WordPress username for auto-login (omit if relying on a manually-authenticated persistent session)",
+    description: "WordPress username for auto-login (omit if you log in manually in a session)",
   },
   wpPassword: {
     envVar: "WP_PASSWORD",
     required: false,
-    description: "WordPress password for auto-login (omit if relying on a manually-authenticated persistent session)",
+    description: "WordPress password for auto-login (omit if you log in manually in a session)",
   },
   wpLoginUrl: {
     envVar: "WP_LOGIN_URL",

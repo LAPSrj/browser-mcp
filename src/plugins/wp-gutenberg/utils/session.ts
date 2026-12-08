@@ -2,8 +2,8 @@ import type { Page } from "playwright";
 import type { CoreUtils, SessionHook } from "../../types.js";
 
 const NO_SESSION_ID_WARNING =
-  "No session_id passed; ran ephemeral. State won't carry to your next call. " +
-  "Pass session_id from open_session() for multi-call cohesion.";
+  "No session_id was passed, so the call ran in a one-shot browser and its state won't carry to your next call. " +
+  "Pass a session_id from open_session() to keep state between calls.";
 
 export interface ResolvedGutenbergSession {
   page: Page;

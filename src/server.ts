@@ -16,7 +16,7 @@ import { actionSchema, actionsDesc, useSchemaField, browserStackFields, resultPa
 import { applyResultPath } from "./utils/result-file.js";
 import { compactErrorMessage } from "./utils/errors.js";
 import { trimMemoryWhenIdle } from "./utils/memory-trim.js";
-import { allPrimitives } from "./core/primitives.js";
+import { allPrimitives, SELECTOR_SYNTAX } from "./core/primitives.js";
 import { sessionManager } from "./core/sessions.js";
 import { describePrompt, RESPOND_HINT, type PromptTracker } from "./core/prompts.js";
 
@@ -109,12 +109,10 @@ function appendModeWarning(result: any, use: UseParam): any {
   const names = Array.isArray(use) ? use : use ? [use] : [];
   const list = names.map((n) => `"${n}"`).join(", ");
   const warning =
-    `⚠️ use: ${list} had no effect on this call. Session modes are applied only ` +
-    `to per-call tools (e.g. screenshot/capture without a session_id, and plugin ` +
-    `tools like wp-gutenberg) — NOT to open_session, session_id tools ` +
-    `(navigate/evaluate_script/click/…), or attach_cdp sessions. Any auth/cookie ` +
-    `the mode would inject was NOT applied. For a credentialed attach_cdp profile, ` +
-    `authenticate the profile directly instead of passing use:.`;
+    `⚠️ use: ${list} had no effect on this call. Modes apply only to calls that run in a one-shot browser ` +
+    `(multi_screenshot, or a dev tool without session_id) and to plugin tools like wp-gutenberg. They don't apply ` +
+    `to open_session, to calls with a session_id, or to attach_cdp sessions, so any login cookie the mode would ` +
+    `add was not set. For an attach_cdp profile, log in to the profile itself instead of passing use.`;
   if (result && Array.isArray(result.content)) {
     return { ...result, content: [...result.content, { type: "text" as const, text: warning }] };
   }
@@ -241,10 +239,14 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
 
   const toolTimeout = config.toolTimeout ?? 90000;
 
-  const server = new McpServer({
-    name: "browser-mcp",
-    version: "0.1.1",
-  });
+  const server = new McpServer(
+    { name: "browser-mcp", version: "0.1.1" },
+    {
+      instructions:
+        "Selector syntax, for each `selector` parameter that points here and for selectors in `actions` steps: " +
+        SELECTOR_SYNTAX,
+    },
+  );
 
   const defaultOutputDir = config.outputDir ?? ".browser";
 
@@ -291,9 +293,9 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
   // ---------- multi_screenshot ----------
   register(
     "multi_screenshot",
-    "Screenshot a URL across several browsers and viewports in one call, in fresh ephemeral browsers (no cookies, auth, or state). " +
-      "For a page in an existing session use screenshot({session_id}); for one element use element_screenshot. " +
-      "Errors if the page can't load (TLS, DNS, refused, HTTP 5xx).",
+    "Screenshot a URL in several browsers and viewports in one call. Each runs in a one-shot browser with no cookies, login or other state. " +
+      "Use screenshot({session_id}) for a page in a session, and element_screenshot for one element. " +
+      "Fails if the page can't load (TLS, DNS, refused, HTTP 5xx).",
     {
       url: z.string().describe(urlDescription),
       browsers: z
@@ -331,9 +333,9 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
   // ---------- element_screenshot ----------
   register(
     "element_screenshot",
-    "Screenshot one element (CSS selector) of a URL in a fresh ephemeral browser (no cookies or auth). " +
-      "For an element in an existing session use screenshot({session_id, selector}). " +
-      "Errors if the page can't load (TLS, DNS, refused).",
+    "Screenshot one element (CSS selector) of a URL in a one-shot browser with no cookies or login. " +
+      "Use screenshot({session_id, selector}) for an element in a session. " +
+      "Fails if the page can't load (TLS, DNS, refused).",
     {
       url: z.string().describe(urlVisitDescription),
       selector: z.string().describe("CSS selector"),
