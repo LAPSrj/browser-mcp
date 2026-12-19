@@ -25,6 +25,13 @@ Features:
   (any OS) and real iOS Safari devices, with Local tunneling to test
   private / localhost URLs.
 
+## Upgrading
+
+Each minor and major version has a
+[GitHub release](https://github.com/LAPSrj/browser-mcp/releases) whose notes
+list what changed since the previous release, and for breaking changes, how
+to update your calls. Read them with `gh release view v<version> --repo LAPSrj/browser-mcp`.
+
 ## Install
 
 ```bash

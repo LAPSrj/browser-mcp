@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ServerConfig } from "./config.js";
@@ -17,6 +18,8 @@ import { trimMemoryWhenIdle } from "./utils/memory-trim.js";
 import { allPrimitives, SELECTOR_SYNTAX } from "./core/primitives.js";
 import { sessionManager } from "./core/sessions.js";
 import { describePrompt, RESPOND_HINT, type PromptTracker } from "./core/prompts.js";
+
+const { version: VERSION } = createRequire(import.meta.url)("../package.json") as { version: string };
 
 /**
  * Tools (or a tool's actions) that don't touch a tab's page, so they still
@@ -244,7 +247,7 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
   const toolTimeout = config.toolTimeout ?? 90000;
 
   const server = new McpServer(
-    { name: "browser-mcp", version: "0.1.1" },
+    { name: "browser-mcp", version: VERSION },
     {
       instructions:
         "Selector syntax, for each `selector` parameter that points here and for selectors in `actions` steps: " +
