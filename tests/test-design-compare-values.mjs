@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Comparison rules shared by design_compare and design_audit:
+// Comparison rules of design_audit's CSS checks, with and without an expected side:
 //   - text-align: start/end equal left/right according to the element's direction.
 //   - colors: alpha below 1 is part of the color (compared within 0.02), so a
 //     semi-transparent expected color fails against an opaque one.
@@ -86,20 +86,18 @@ function check(toolName, parsedElements) {
 
 let failed = 0;
 try {
-  const { designCompareTool } = await import("../dist/plugins/design-compare/tools/design-compare.js");
-  const compare = await designCompareTool({ url, viewport: { width: 400, height: 300 }, elements });
-  failed += check("design_compare", JSON.parse(compare.content.at(-1).text).elements);
-
   const { designAuditTool } = await import("../dist/plugins/design-compare/tools/design-audit.js");
+  const viewport = { width: 400, height: 300 };
+  const checksOnly = await designAuditTool({ actual: { url, viewport }, elements });
+  failed += check("design_audit (CSS checks only)", JSON.parse(checksOnly.content[0].text).elements);
+
   const audit = await designAuditTool({
-    url,
-    referenceUrl: url,
-    rootSelector: "main",
-    viewport: { width: 400, height: 300 },
+    actual: { url, viewport, selector: "main" },
+    expected: { url, viewport, selector: "main" },
     elements,
-    outputDir: OUT_DIR,
+    output_dir: OUT_DIR,
   });
-  failed += check("design_audit", JSON.parse(audit.content.at(-1).text).designCompare.elements);
+  failed += check("design_audit (with expected)", JSON.parse(audit.content[0].text).elements);
 } finally {
   server.close();
 }

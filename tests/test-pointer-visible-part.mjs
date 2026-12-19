@@ -118,7 +118,7 @@ try {
   const url = `data:text/html,${encodeURIComponent(
     PAGE.replace("<body", `<body onmouseover="if(event.target.id)this.dataset.over=event.target.id" onclick="this.dataset.clicked=event.target.id+':'+event.clientX"`),
   )}`;
-  const shot = await call("element_screenshot", {
+  const shot = await call("screenshot", {
     url,
     selector: "#plain",
     inline_image: false,

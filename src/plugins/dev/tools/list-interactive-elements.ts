@@ -1,11 +1,8 @@
-import type { Page, Frame } from "playwright";
-import { hasFramePierce, resolveLocator, splitFramePierce } from "../../../utils/locator.js";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
-import { sessionManager } from "../../../core/sessions.js";
+import type { Page, Frame, Locator } from "playwright";
 import { childFrames, frameContentBox, framePath } from "../../../utils/frames.js";
+import { withTarget, type TargetParams } from "../../../utils/target.js";
+import { json, err } from "../../../utils/result.js";
+import { firstMatch, matchFields } from "./first-match.js";
 
 // Bundled discovery: returns every clickable / form element on the page with
 // the metadata an agent needs to drive it — role, accessible name, visible
@@ -14,11 +11,8 @@ import { childFrames, frameContentBox, framePath } from "../../../utils/frames.j
 // accessibility_snapshot multi-call pattern into one round-trip and adds the
 // value the agent always reconstructs by hand: a click-ready selector string.
 
-export interface ListInteractiveElementsParams extends BrowserStackTarget {
-  url?: string;
-  session_id?: string;
-  tab_id?: string;
-  /** CSS selector to scope the scan (default: "body" — entire page). */
+export interface ListInteractiveElementsParams extends TargetParams {
+  /** Element to scope the scan to (default: the whole page, iframes included). */
   scope?: string;
   /** Max elements to return. Default 100. */
   cap?: number;
@@ -26,9 +20,6 @@ export interface ListInteractiveElementsParams extends BrowserStackTarget {
   include_hidden?: boolean;
   /** Return the text typed into password fields. Default false: a filled one reads "[hidden]". */
   include_passwords?: boolean;
-  actions?: AnyAction[];
-  useBrowserStack?: boolean;
-  viewport?: { width: number; height: number };
 }
 
 interface InteractiveElement {
@@ -46,99 +37,54 @@ interface InteractiveElement {
 }
 
 interface Result {
-  scope: string;
   count: number;
   truncated: boolean;
-  totalMatched: number;
+  total_matched: number;
   elements: InteractiveElement[];
 }
 
 export async function listInteractiveElementsTool(params: ListInteractiveElementsParams) {
-  const {
-    url,
-    session_id,
-    tab_id,
-    scope = "body",
-    cap = 100,
-    include_hidden = false,
-    include_passwords = false,
-    actions = [],
-    useBrowserStack = false,
-    viewport = { width: 1280, height: 720 },
-  } = params;
+  const { scope, cap = 100, include_hidden = false, include_passwords = false } = params;
+  const opts: ScanOptions = { cap, includeHidden: include_hidden, includePasswords: include_passwords };
 
-  if (!session_id && !url) {
-    return {
-      content: [{ type: "text" as const, text: "url is required when session_id is not provided" }],
-      isError: true,
-    };
-  }
-
-  let page: Page;
-  let cleanup: (() => Promise<void>) | null = null;
-
-  if (session_id) {
-    sessionManager.touch(session_id);
-    page = sessionManager.getPage(session_id, tab_id);
-  } else {
-    const session = await launchSession({
-      browser: "chromium" as BrowserName,
-      viewport,
-      useBrowserStack,
-      ...pickBrowserStack(params),
+  return withTarget(params, { tool: "list_interactive_elements" }, async ({ page }) => {
+    if (scope !== undefined) {
+      const m = await firstMatch(page, scope);
+      if (!m) return err(`scope ${scope} matches nothing on the page.`);
+      const owner = await (await m.locator.elementHandle({ timeout: 5000 }))?.ownerFrame();
+      const inFrameScope = !!owner && owner !== page.mainFrame();
+      const r = inFrameScope ? await scanInFrame(scope, m.locator, opts) : await m.locator.evaluate(runInPage, opts);
+      return json({ scope, ...matchFields(scope, m), ...r, elements: await inPagePx(page, (r as { elements: InteractiveElement[] }).elements) });
+    }
+    const own: Result = await page.locator("body").first().evaluate(runInPage, opts);
+    // A whole-page scan also covers iframes (cross-origin and closed-shadow-root
+    // ones too). Overlay iframes (modals, consent banners, chat widgets) come
+    // before the page's elements, because they block it. Embeds (video, ads,
+    // maps) come after, so they can't push the page's own elements past the cap.
+    const framed = await scanFrames(page, opts);
+    const overlays = framed.elements.filter((e) => framed.overlay.has(e.frame!));
+    const embeds = framed.elements.filter((e) => !framed.overlay.has(e.frame!));
+    const elements = [...overlays, ...own.elements, ...embeds].slice(0, cap);
+    const totalMatched = own.total_matched + framed.totalMatched;
+    const frames = framed.frames.map((f) => ({
+      ...f,
+      listed: elements.filter((e) => e.frame === f.selector).length,
+    }));
+    return json({
+      count: elements.length,
+      truncated: elements.length < totalMatched,
+      total_matched: totalMatched,
+      ...(frames.length > 0 ? { frames } : {}),
+      elements: await inPagePx(page, elements),
     });
-    page = session.page;
-    cleanup = () => closeSession(session);
-  }
+  });
+}
 
-  try {
-    if (url) await navigateTo(page, url);
-
-    let actionStopMsg: string | undefined;
-    let assertionsMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt, assertions } = await runActions(page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
-      assertionsMsg = formatAssertions(assertions);
-    }
-
-    const opts: ScanOptions = { cap, includeHidden: include_hidden, includePasswords: include_passwords };
-    let result: Record<string, unknown>;
-    if (hasFramePierce(scope)) {
-      result = await scanOneFrame(page, scope, opts);
-    } else {
-      const own: Result = await page.evaluate(runInPage, { scope, ...opts });
-      // A whole-page scan also covers iframes (cross-origin and closed-shadow-root
-      // ones too). Overlay iframes (modals, consent banners, chat widgets) come
-      // before the page's elements, because they block it. Embeds (video, ads,
-      // maps) come after, so they can't push the page's own elements past the cap.
-      const framed = scope === "body" ? await scanFrames(page, opts) : null;
-      const overlays = framed?.elements.filter((e) => framed.overlay.has(e.frame!)) ?? [];
-      const embeds = framed?.elements.filter((e) => !framed.overlay.has(e.frame!)) ?? [];
-      const elements = [...overlays, ...own.elements, ...embeds].slice(0, cap);
-      const totalMatched = own.totalMatched + (framed?.totalMatched ?? 0);
-      const frames = framed?.frames.map((f) => ({
-        ...f,
-        listed: elements.filter((e) => e.frame === f.selector).length,
-      })) ?? [];
-      result = {
-        scope,
-        count: elements.length,
-        truncated: elements.length < totalMatched,
-        totalMatched,
-        ...(frames.length > 0 ? { frames } : {}),
-        elements,
-      };
-    }
-
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-    if (assertionsMsg) content.push({ type: "text", text: assertionsMsg });
-    content.push({ type: "text", text: JSON.stringify(result, null, 2) });
-    return { content };
-  } finally {
-    if (cleanup) await cleanup();
-  }
+/** Rects are read in window px; report them in px from the page's top-left, like every other tool. */
+async function inPagePx(page: Page, elements: InteractiveElement[]): Promise<InteractiveElement[]> {
+  const s = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+  if (s.x === 0 && s.y === 0) return elements;
+  return elements.map((e) => ({ ...e, rect: { ...e.rect, x: e.rect.x + Math.round(s.x), y: e.rect.y + Math.round(s.y) } }));
 }
 
 interface ScanOptions {
@@ -180,12 +126,12 @@ async function scanFrames(
       ? overlayFrames.has(parent)
       : await isOverlayIframe(frame);
     if (isOverlay) overlayFrames.add(frame);
-    const r = await frame.evaluate(runInPage, { scope: "body", ...opts }).catch(() => null);
+    const r = await frame.locator("body").first().evaluate(runInPage, opts, { timeout: 5000 }).catch(() => null);
     if (!r) continue;
     const prefix = await framePath(frame);
     if (isOverlay) overlay.add(prefix);
-    frames.push({ selector: prefix, url: frame.url(), overlay: isOverlay, elements: r.totalMatched });
-    totalMatched += r.totalMatched;
+    frames.push({ selector: prefix, url: frame.url(), overlay: isOverlay, elements: r.total_matched });
+    totalMatched += r.total_matched;
     elements.push(...r.elements.map((el) => inFrame(el, prefix, box)));
   }
   return { elements, totalMatched, frames, overlay };
@@ -224,23 +170,21 @@ async function isOverlayIframe(frame: Frame): Promise<boolean> {
   }).catch(() => false);
 }
 
-// scope with ` >>> ` (e.g. `iframe[title="Video"] >>> body`): list only the
-// contents of that frame, under the CSS after the last ` >>> `.
-async function scanOneFrame(page: Page, scope: string, opts: ScanOptions): Promise<Record<string, unknown>> {
-  const handle = await resolveLocator(page, scope).first().elementHandle({ timeout: 5000 });
+// A scope inside an iframe (e.g. `iframe[title="Video"] >>> body`): list only
+// the contents of that element, with the frame prefix on each selector_hint.
+async function scanInFrame(scope: string, root: Locator, opts: ScanOptions): Promise<Record<string, unknown>> {
+  const handle = await root.elementHandle({ timeout: 5000 });
   const frame = handle ? await handle.ownerFrame() : null;
   if (!frame) throw new Error(`scope "${scope}" matched nothing`);
-  const inner = splitFramePierce(scope).pop()!;
   const prefix = await framePath(frame);
-  const r: Result = await frame.evaluate(runInPage, { scope: inner, ...opts });
+  const r: Result = await root.evaluate(runInPage, opts);
   const box = await frameContentBox(frame);
-  return { ...r, scope, frame: prefix, elements: r.elements.map((el) => inFrame(el, prefix, box)) };
+  return { ...r, frame: prefix, elements: r.elements.map((el) => inFrame(el, prefix, box)) };
 }
 
-// In-page collector. Stays self-contained — no external function refs.
-function runInPage(args: { scope: string } & ScanOptions): Result {
-  const { scope, cap, includeHidden, includePasswords } = args;
-  const root = document.querySelector(scope) ?? document.body;
+// In-page collector, run on the root element. Stays self-contained — no external function refs.
+function runInPage(root: Element, args: ScanOptions): Result {
+  const { cap, includeHidden, includePasswords } = args;
 
   // Interactive-element query. Broad enough to catch ARIA-roled elements
   // that aren't semantic HTML, narrow enough that we don't drown the agent
@@ -459,10 +403,9 @@ function runInPage(args: { scope: string } & ScanOptions): Result {
   }
 
   return {
-    scope,
     count: collected.length,
     truncated: collected.length < totalMatched,
-    totalMatched,
+    total_matched: totalMatched,
     elements: collected,
   };
 }

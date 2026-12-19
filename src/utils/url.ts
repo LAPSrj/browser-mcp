@@ -6,6 +6,23 @@ export function isAbsoluteUrl(url: string): boolean {
   return /^[a-z][a-z0-9+.-]*:(?!\d)/i.test(url);
 }
 
+let configuredBaseUrl: string | undefined;
+
+/** The server's BROWSER_MCP_BASE_URL, for relative URLs in tool calls. */
+export function setBaseUrl(baseUrl: string | undefined): void {
+  configuredBaseUrl = baseUrl;
+}
+
+/** A tool call's URL, resolved against the server's base URL when relative. */
+export function resolveCallUrl(url: string): string {
+  return resolveUrl(url, configuredBaseUrl);
+}
+
+/** "Absolute URL", or that a relative one works, for url parameter descriptions. */
+export function urlDescription(): string {
+  return configuredBaseUrl ? `Absolute URL or path relative to ${configuredBaseUrl}` : "Absolute URL";
+}
+
 /**
  * Resolve a URL that may be relative against a base URL.
  * If the URL is already absolute (has a protocol), it is returned as-is.

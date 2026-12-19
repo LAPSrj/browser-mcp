@@ -9,10 +9,10 @@
  *
  *   1. Playwright's locator.screenshot of #b is 201x101 with a blue row and
  *      column from the neighbour (the bug).
- *   2. element_screenshot (Chromium, Firefox, WebKit) and
+ *   2. screenshot({url, selector}) (Chromium, Firefox, WebKit) and
  *      screenshot({session_id, selector}) capture #b at 200x100, red to every edge.
- *   3. captureElement with padding 5 is 210x110 with the block starting at row 5.
- *   4. #tall comes out 200x900 and #hdr 300x41, and the rect is in viewport
+ *   3. captureArea with padding 5 is 210x110 with the block starting at row 5.
+ *   4. #tall comes out 200x900 and #hdr 300x41, and the origin is in page
  *      coordinates.
  *   5. A capture of an element inside the viewport fires no resize event.
  *
@@ -30,10 +30,10 @@ import { PNG } from "pngjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, "..", "dist");
 const load = (p) => import(pathToFileURL(path.join(dist, p)).href);
-const { elementScreenshotTool } = await load("core/element-screenshot.js");
-const { capturePrimitives } = await load("core/primitives.js");
+const { allPrimitives } = await load("core/primitives.js");
 const { sessionManager } = await load("core/sessions.js");
-const { captureElement } = await load("utils/element-capture.js");
+const { captureArea } = await load("utils/capture.js");
+const screenshot = allPrimitives().screenshot.handler;
 
 let passed = 0;
 let failed = 0;
@@ -83,16 +83,16 @@ try {
     await browser.close();
   }
 
-  console.log("\n2. element_screenshot and screenshot({session_id, selector})");
+  console.log("\n2. screenshot({url, selector}) and screenshot({session_id, selector})");
   for (const browser of ["chromium", "firefox", "webkit"]) {
-    const res = await elementScreenshotTool({ url, selector: "#b", browser, outputDir: outDir });
+    const res = await screenshot({ url, selector: "#b", browser, viewport: { width: 1280, height: 720 }, output_dir: outDir });
     const img = res.content.find((c) => c.type === "image");
     const png = PNG.sync.read(Buffer.from(img.data, "base64"));
-    assert(size(png) === "200x100" && redToEdges(png), `element_screenshot in ${browser} is the block's painted box`, size(png));
+    assert(size(png) === "200x100" && redToEdges(png), `a one-shot element capture in ${browser} is the block's painted box`, size(png));
   }
   const session = await sessionManager.open({ browser: "chromium", viewport: { width: 1280, height: 720 }, url });
   try {
-    const out = JSON.parse((await capturePrimitives.screenshot.handler({
+    const out = JSON.parse((await screenshot({
       session_id: session.session_id,
       selector: "#b",
       output_dir: outDir,
@@ -104,7 +104,7 @@ try {
 
     console.log("\n3. Padding");
     {
-      const { png: buf } = await captureElement(page.locator("#b"), { padding: 5 });
+      const { png: buf } = await captureArea(page, { selector: "#b", padding: 5 });
       const png = PNG.sync.read(buf);
       assert(size(png) === "210x110", "the capture is the block plus 5px on each side", size(png));
       assert(!isRed(png, 100, 4) && isRed(png, 100, 5) && isRed(png, 100, 104) && !isRed(png, 100, 105),
@@ -115,14 +115,14 @@ try {
 
     console.log("\n4. Taller than the viewport, and fixed");
     {
-      const { png: buf, rect } = await captureElement(page.locator("#tall"));
+      const { png: buf, origin } = await captureArea(page, { selector: "#tall" });
       const png = PNG.sync.read(buf);
       assert(size(png) === "200x900" && redToEdges(png), "#tall is captured whole", size(png));
-      const top = await page.locator("#tall").evaluate((el) => el.getBoundingClientRect().top);
-      assert(rect.y === Math.round(top) && rect.height === 900, "the rect is in viewport coordinates", JSON.stringify({ rect, top }));
+      const top = await page.locator("#tall").evaluate((el) => el.getBoundingClientRect().top + scrollY);
+      assert(origin.y === Math.round(top), "the origin is in page coordinates", JSON.stringify({ origin, top }));
     }
     {
-      const { png: buf } = await captureElement(page.locator("#hdr"));
+      const { png: buf } = await captureArea(page, { selector: "#hdr" });
       const png = PNG.sync.read(buf);
       assert(size(png) === "300x41" && redToEdges(png), "the fixed header is captured at its painted size", size(png));
     }
@@ -131,7 +131,7 @@ try {
     {
       await page.locator("#b").scrollIntoViewIfNeeded();
       const before = await page.evaluate(() => window.resizes);
-      await captureElement(page.locator("#b"));
+      await captureArea(page, { selector: "#b" });
       const after = await page.evaluate(() => window.resizes);
       assert(after === before, "no resize event fired", `${before} -> ${after}`);
     }

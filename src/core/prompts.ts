@@ -166,7 +166,7 @@ export class PromptTracker {
   private watching = new WeakMap<Page, Promise<void>>();
   private cdpSessions = new Set<CDPSession>();
   private openListeners = new Set<(p: PromptInfo) => void>();
-  /** handle_next_dialog: answer the next dialog on a tab without asking. */
+  /** respond_prompt with next: answer the next dialog on a tab without asking. */
   private presets = new Map<string, PromptAnswer>();
   private browserCdp?: Promise<CDPSession>;
   private closed = false;
@@ -459,7 +459,7 @@ export class PromptTracker {
 }
 
 /**
- * page.goto for session setup (open_session / open_tab url) that stops
+ * page.goto for session setup (open_session / tabs open url) that stops
  * waiting when the page opens a prompt: a held dialog or HTTP login would
  * otherwise keep the navigation, and the tool call, waiting until timeout.
  * Navigation errors are swallowed; the next page call shows them.

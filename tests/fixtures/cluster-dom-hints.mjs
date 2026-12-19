@@ -106,7 +106,7 @@ console.log("=== Test 6: offset resolves hits; output coords stay in cluster fra
   const result = await annotateClusters(
     page,
     [{ x: 0, y: 0, width: 200, height: 50, pixels: 9999 }],
-    { offsetX: 100, offsetY: 100 },
+    { originX: 100, originY: 100 },
   );
   const ann = result[0];
   assert(ann.cluster.x === 0 && ann.cluster.y === 0, "cluster bbox stays in input (diff-image) frame");
@@ -197,12 +197,11 @@ console.log("=== Test 10: containerHint fallback when all hints are filtered out
   ]);
   const ann = result[0];
   assert(ann.intersecting.length === 0, "no intersecting hits after wrapper filter");
-  assert(ann.containerHint, "containerHint populated as fallback");
-  assert(ann.containerHint?.classes?.includes("wrapper"), ".wrapper selected as smallest container");
-  assert(ann.containerHint?.offsetWithin &&
-    ann.containerHint.offsetWithin.x === 800 &&
-    ann.containerHint.offsetWithin.y === 800,
-    `offsetWithin relative to container origin (got ${JSON.stringify(ann.containerHint?.offsetWithin)})`);
+  // The cluster is outside the window, so annotateClusters scrolls to it:
+  // elementsFromPoint then reaches .wrapper, and the container fallback isn't needed.
+  const hint = ann.containerHint ?? ann.centerStack[0];
+  assert(hint?.classes?.includes("wrapper"), `.wrapper named for an off-screen cluster (${JSON.stringify(hint?.classes)})`);
+  assert(await page.evaluate(() => scrollX === 0 && scrollY === 0), "the scroll position is put back");
 }
 
 console.log("=== Test 11: containerHint absent when intersecting has hits ===");

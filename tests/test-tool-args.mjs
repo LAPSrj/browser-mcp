@@ -7,7 +7,7 @@
 //    working directory with outputDir set (BROWSER_MCP_OUTPUT_DIR):
 //    - screenshot({session_id, outputDir: ".tmp/shots"}), the call that used
 //      to drop outputDir and write .browser/capture-*.png, writes to .tmp/shots
-//    - screenshot and save_html without a folder use the configured outputDir
+//    - screenshot and save_page without a folder use the configured outputDir
 //    - an unknown argument is an error and writes nothing
 //    - no .browser folder is created
 //    Launches Playwright Chromium.
@@ -67,7 +67,7 @@ console.log("1. normalizeArgs");
     bad,
   );
 
-  const camel = normalizeArgs("multi_screenshot", new Set(["url", "outputDir"]), { url: "u", output_dir: "z" }, "def");
+  const camel = normalizeArgs("some_tool", new Set(["url", "outputDir"]), { url: "u", output_dir: "z" }, "def");
   check(camel.params?.outputDir === "z", "snake_case renamed to a camelCase argument too", camel);
 }
 
@@ -115,11 +115,11 @@ try {
     b.content,
   );
 
-  const c = await client.callTool({ name: "save_html", arguments: { session_id: sid } });
+  const c = await client.callTool({ name: "save_page", arguments: { session_id: sid, format: "html" } });
   const cPath = c.isError ? null : parse(c).path;
   check(
     !c.isError && path.dirname(path.resolve(cPath)) === path.join(tmp, ".tmp/default"),
-    "save_html without a folder uses the configured outputDir",
+    "save_page without a folder uses the configured outputDir",
     c.content,
   );
 

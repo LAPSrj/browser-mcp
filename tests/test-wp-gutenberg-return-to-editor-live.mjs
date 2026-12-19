@@ -56,19 +56,11 @@ function check(cond, label, detail) {
 }
 
 // The same core utils src/index.ts gives plugins.
-const { launchSession, closeSession } = await load("utils/browser.js");
 const { navigateTo } = await load("utils/navigate.js");
 const { runActions } = await load("utils/actions.js");
 const { saveFile, generateFilename } = await load("utils/file.js");
 const { createPreviewBuffer } = await load("utils/resize.js");
 const coreUtils = {
-  launchSession,
-  closeSession,
-  getSessionPage: (session_id, tab_id) => {
-    const page = sessionManager.getPage(session_id, tab_id);
-    sessionManager.touch(session_id);
-    return page;
-  },
   listSessions: () => sessionManager.list(),
   navigateTo,
   runActions,
@@ -116,7 +108,8 @@ try {
     save_before_frontend: false,
   });
   check(!bh.isError, "block_html succeeded", bh.content[0]?.text?.slice(0, 300));
-  check(!bh._warnings?.some((w) => /Couldn't return/.test(w)), "no return warning", bh._warnings);
+  const backNote = bh.content.find((c) => /Couldn't return/.test(c.text ?? ""));
+  check(!backNote, "no return warning", backNote?.text);
 
   console.log("3. session is back on the editor");
   const page = sessionManager.getPage(sid);

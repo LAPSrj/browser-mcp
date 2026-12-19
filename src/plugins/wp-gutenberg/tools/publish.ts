@@ -1,103 +1,48 @@
-import type { CoreUtils, ToolResponse } from "../../types.js";
-import { siteAuthHook, assertCanWrite, type WpSites } from "../../wp/sites.js";
+import { assertCanWrite, type WpSites } from "../../wp/sites.js";
 import { resolveToolSite } from "../utils/site.js";
 import { navigateToEditor, checkEditorError } from "../utils/editor.js";
 import { savePost, editPostStatus } from "../utils/wp-data.js";
-import { resolveGutenbergSession } from "../utils/session.js";
+import { withGutenbergTarget, type GutenbergTargetParams } from "../utils/session.js";
+import { err, json, type ToolResult } from "../../../utils/result.js";
 
-export function createPublishHandler(
-  core: CoreUtils,
-  sites: WpSites,
-) {
-  return async (params: {
+export function createPublishHandler(sites: WpSites) {
+  return async (params: GutenbergTargetParams & {
     post_id: number;
     status?: string;
-    session_id?: string;
     site?: string;
     allow_write?: boolean;
-  }): Promise<ToolResponse> => {
-    const {
-      post_id,
-      status = "publish",
-      session_id,
-      allow_write,
-    } = params;
-
-    const site = resolveToolSite(core, sites, params);
+  }): Promise<ToolResult> => {
+    const { post_id, status = "publish", allow_write } = params;
+    const site = resolveToolSite(sites, params);
     assertCanWrite(site, allow_write, "save or publish a post");
 
-    const resolved = await resolveGutenbergSession(core, {
-      session_id,
-      toolName: "gutenberg_publish",
-      sessionHooks: [siteAuthHook(site)],
-    });
+    return withGutenbergTarget(params, { tool: "wp-gutenberg_publish", site, post_id }, async ({ target: { page } }) => {
+      await navigateToEditor(page, post_id, site, sites);
+      const editorError = await checkEditorError(page);
+      if (editorError) return err(`Editor error: ${editorError}`);
 
-    try {
-      await navigateToEditor(resolved.page, post_id, site, sites);
-
-      const editorError = await checkEditorError(resolved.page);
-      if (editorError) {
-        return {
-          content: [{ type: "text", text: `Editor error: ${editorError}` }],
-          isError: true,
-        };
-      }
-
-      // Idempotent publish: skip the editPost + savePost dispatches when the
-      // post is already in the requested status AND has no dirty edits. This
-      // avoids sending redundant REST calls on re-runs.
-      const currentStatus = await resolved.page.evaluate(() => {
+      // Skip the dispatches when the post already has the status and no
+      // unsaved edits, so a re-run sends no REST calls.
+      const currentStatus = await page.evaluate(() => {
         const wp = (window as any).wp;
-        const post = wp.data.select("core/editor").getCurrentPost();
-        return post?.status as string | undefined;
+        return wp.data.select("core/editor").getCurrentPost()?.status as string | undefined;
       });
-
       const statusNeedsChange = currentStatus !== status;
-      if (statusNeedsChange) {
-        await editPostStatus(resolved.page, status);
-      }
+      if (statusNeedsChange) await editPostStatus(page, status);
 
-      const isDirty = await resolved.page.evaluate(() => {
-        const wp = (window as any).wp;
-        const sel = wp.data.select("core/editor");
-        return typeof sel.isEditedPostDirty === "function"
-          ? sel.isEditedPostDirty()
-          : true;
+      const isDirty = await page.evaluate(() => {
+        const sel = (window as any).wp.data.select("core/editor");
+        return typeof sel.isEditedPostDirty === "function" ? sel.isEditedPostDirty() : true;
       });
 
-      let postInfo;
-      let skipped = false;
-      if (statusNeedsChange || isDirty) {
-        postInfo = await savePost(resolved.page, allow_write);
-      } else {
-        skipped = true;
-        postInfo = await resolved.page.evaluate(() => {
-          const wp = (window as any).wp;
-          const post = wp.data.select("core/editor").getCurrentPost();
-          return {
-            id: post.id,
-            link: post.link,
-            status: post.status,
-          };
+      const saved = statusNeedsChange || isDirty;
+      const post = saved
+        ? await savePost(page, allow_write)
+        : await page.evaluate(() => {
+          const p = (window as any).wp.data.select("core/editor").getCurrentPost();
+          return { id: p.id as number, link: p.link as string, status: p.status as string };
         });
-      }
-
-      const response: ToolResponse = {
-        content: [{
-          type: "text",
-          text: [
-            skipped
-              ? `Post ${post_id} already ${postInfo.status} with no pending changes — save skipped.`
-              : `Post ${post_id} saved.`,
-            `Status: ${postInfo.status}`,
-            `URL: ${postInfo.link}`,
-          ].join("\n"),
-        }],
-      };
-      if (resolved.warnings.length > 0) response._warnings = resolved.warnings;
-      return response;
-    } finally {
-      await resolved.cleanup();
-    }
+      return json({ post_id, saved, status: post.status, url: post.link });
+    });
   };
 }

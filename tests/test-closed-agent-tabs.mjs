@@ -154,7 +154,7 @@ async function main() {
   const server = startServer();
   await server.init();
   const opened = await server.call("open_session", { attach_cdp: true, user_data_dir: PROFILE_WIN });
-  await server.call("open_tab", { session_id: opened.session_id });
+  await server.call("tabs", { action: "open", session_id: opened.session_id });
   const sTabs = await sidecarTabs(server.child.pid, 2);
   const exited = new Promise((r) => server.child.on("exit", (code, signal) => r({ code, signal })));
   server.child.stdin.end();

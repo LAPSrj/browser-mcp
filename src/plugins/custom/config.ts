@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { pageTargetFields } from "../../utils/schemas.js";
 
 // The JSON file named by BROWSER_MCP_CUSTOM_CONFIG. Data only: each tool runs
 // commands from the file and either returns their output or types it into
@@ -9,7 +10,8 @@ import { z } from "zod";
 
 const NAME = /^[a-z][a-z0-9_]*$/;
 const PLACEHOLDER = /\{([a-z][a-z0-9_]*)\}/g;
-const RESERVED_PARAMS = new Set(["url", "session_id", "tab_id", "timeout"]);
+// Every tool also takes the page-target fields, so a param can't reuse their names.
+const RESERVED_PARAMS = new Set([...Object.keys(pageTargetFields()), "timeout"]);
 const ERROR_KEY = /^([1-9][0-9]{0,2}|default)$/;
 
 const argvSchema = z.array(z.string()).min(1);

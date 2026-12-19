@@ -157,17 +157,27 @@ export interface FontIssues {
  * returns null when every requested face loaded, and never throws for a font
  * that fails or never answers.
  */
-export function watchFonts(page: Page): { settle(opts?: { timeoutMs?: number }): Promise<FontIssues | null> } {
+export function watchFonts(page: Page): {
+  settle(opts?: { timeoutMs?: number }): Promise<FontIssues | null>;
+  /** Stop watching, e.g. on a session page that outlives the call. */
+  stop(): void;
+} {
   const failedRequests = new Map<string, string>();
-  page.on("requestfailed", (req) => {
+  const onFailed = (req: import("playwright").Request) => {
     if (req.resourceType() !== "font" || failedRequests.has(req.url())) return;
     failedRequests.set(req.url(), req.failure()?.errorText ?? "request failed");
-  });
-  page.on("response", (res) => {
+  };
+  const onResponse = (res: import("playwright").Response) => {
     if (res.request().resourceType() === "font" && !res.ok()) failedRequests.set(res.url(), `HTTP ${res.status()}`);
-  });
+  };
+  page.on("requestfailed", onFailed);
+  page.on("response", onResponse);
 
   return {
+    stop() {
+      page.off("requestfailed", onFailed);
+      page.off("response", onResponse);
+    },
     async settle(opts = {}) {
       const faces = await page.evaluate(async (timeout) => {
         const start = performance.now();

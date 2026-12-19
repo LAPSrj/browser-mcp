@@ -40,7 +40,12 @@ process.env.BROWSER_MCP_FILE_ROOT = root;
 const { isFileUrlInside, fileRoot } = await import("../dist/utils/file-root.js");
 const { allPrimitives } = await import("../dist/core/primitives.js");
 const { sessionManager } = await import("../dist/core/sessions.js");
-const { launchSession, closeSession } = await import("../dist/utils/browser.js");
+// A one-shot browser, opened the way every tool opens one without session_id.
+async function launchOneShot(browser) {
+  const info = await sessionManager.open({ one_shot: true, browser });
+  return { id: info.session_id, page: sessionManager.getPage(info.session_id) };
+}
+const closeOneShot = (s) => sessionManager.close(s.id, "one_shot");
 const { isWsl } = await import("../dist/utils/wsl.js");
 
 const tools = allPrimitives();
@@ -130,13 +135,13 @@ try {
 
     await call("navigate", { session_id: sid, url: url(path.join(root, "page.html")) });
     await page.evaluate((u) => { const a = document.createElement("a"); a.href = u; document.body.append(a); a.click(); }, url(path.join(outside, "secret.zip")));
-    const dlOut = await call("wait_for_download", { session_id: sid, timeout: 1500 });
+    const dlOut = await call("downloads", { action: "wait", session_id: sid, timeout: 1500 });
     check(dlOut.isError || dlOut.body.state !== "completed", "a download from an outside file doesn't happen", JSON.stringify(dlOut.body));
     await page.goto(url(path.join(outside, "secret.zip"))).catch(() => {});
-    const dlOut2 = await call("wait_for_download", { session_id: sid, timeout: 1500 });
+    const dlOut2 = await call("downloads", { action: "wait", session_id: sid, timeout: 1500 });
     check(dlOut2.isError || dlOut2.body.state !== "completed", "navigating to an outside .zip doesn't download it", JSON.stringify(dlOut2.body));
     await page.goto(url(path.join(root, "inside.zip"))).catch(() => {});
-    const dlIn = await call("wait_for_download", { session_id: sid, timeout: 5000 });
+    const dlIn = await call("downloads", { action: "wait", session_id: sid, timeout: 5000 });
     check(dlIn.body.state === "completed", "a download from a file inside the root still works", JSON.stringify(dlIn.body));
 
     const popup = page.waitForEvent("popup", { timeout: 3000 }).catch(() => null);
@@ -155,7 +160,7 @@ try {
 
   console.log("\n=== one-shot launch ===");
   for (const browser of ["chromium", "webkit"]) {
-    const s = await launchSession({ browser });
+    const s = await launchOneShot(browser);
     try {
       let err = "";
       await s.page.goto(url(path.join(outside, "secret.txt"))).catch((e) => { err = e.message; });
@@ -165,7 +170,7 @@ try {
       const contents = await pageContents(s.page);
       check(contents[0].text.includes("INSIDE-OK") && !leaks(contents), `${browser}: one-shot inside page loads without its outside iframe`, JSON.stringify(contents));
     } finally {
-      await closeSession(s);
+      await closeOneShot(s);
     }
   }
 
@@ -218,20 +223,20 @@ try {
       await sleep(1000);
       check(!ffLeaks(await pageContents(page)), `a ${p === "redir" ? "302 redirect" : "meta refresh"} to a file doesn't open it in Firefox`);
     }
-    const tab = await call("open_tab", { session_id: fid, url: url(path.join(outside, "secret.txt")) });
+    const tab = await call("tabs", { action: "open", session_id: fid, url: url(path.join(outside, "secret.txt")) });
     const tabPage = tab.body?.tab_id ? sessionManager.getPage(fid, tab.body.tab_id) : null;
-    check(!tabPage || !ffLeaks(await pageContents(tabPage)), "open_tab on a file doesn't open it in Firefox", JSON.stringify(tab.body));
+    check(!tabPage || !ffLeaks(await pageContents(tabPage)), "tabs open on a file doesn't open it in Firefox", JSON.stringify(tab.body));
   } finally {
     await call("close_session", { session_id: fid }).catch(() => {});
     web.close();
   }
-  const s = await launchSession({ browser: "firefox" });
+  const s = await launchOneShot("firefox");
   try {
     let err = "";
     await s.page.goto(url(path.join(root, "page.html"))).catch((e) => { err = e.message; });
     check(/ERR_ACCESS_DENIED/.test(err) && !ffLeaks(await pageContents(s.page)), "Firefox one-shot goto to a file fails", err || "loaded");
   } finally {
-    await closeSession(s);
+    await closeOneShot(s);
   }
 
   const cdpBrowser = isWindowsOrWsl() ? detectInstalledChromium() : null;

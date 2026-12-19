@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // open_session's and evaluate_script's init_script runs before the page's own
 // scripts, in the main page, its iframes, popups and new tabs, and survives
-// pause_session/resume_session. A script that doesn't parse is refused.
+// close_session({ save }) and open_session({ snapshot }). A script that doesn't parse is refused.
 //
 // Build with `npx tsc` first, then run:
 //   node tests/test-init-script.mjs
@@ -61,6 +61,7 @@ try {
   }
 
   const id = opened[0];
+  const mainTab = sessionManager.describe(id).active_tab_id;
   const main = sessionManager.getPage(id);
 
   console.log("\n=== chromium: iframe, popup, new tab ===");
@@ -78,10 +79,10 @@ try {
 
   await sessionManager.addTab(id, "second", `${BASE}/popup`);
   const tabRegs = await regsOf(sessionManager.getPage(id, "second"));
-  check(tabRegs?.includes("resize@window"), "a tab from open_tab is covered", JSON.stringify(tabRegs));
+  check(tabRegs?.includes("resize@window"), "a tab from tabs open is covered", JSON.stringify(tabRegs));
 
-  console.log("\n=== pause_session / resume_session ===");
-  await sessionManager.switchTab(id, "main");
+  console.log("\n=== close_session save / open_session snapshot ===");
+  await sessionManager.switchTab(id, mainTab);
   const paused = await sessionManager.pauseSession(id);
   opened.shift();
   check(paused.snapshot.init_script === INIT, "the snapshot keeps init_script", String(paused.snapshot.init_script).slice(0, 60));
@@ -101,9 +102,9 @@ try {
 
   console.log("\n=== evaluate_script ===");
   const one = await evaluateScriptTool({ url: `${BASE}/`, init_script: INIT, script: "return window.__regs" });
-  check(!one.isError && JSON.parse(one.content.at(-1).text).includes("scroll@window"), "the one-shot browser runs it", one.content.at(-1).text);
-  const withSession = await evaluateScriptTool({ session_id: plain.session_id, init_script: INIT, script: "return 1" });
-  check(withSession.isError && /open_session/.test(withSession.content[0].text), "with session_id it's refused", withSession.content[0].text);
+  check(!one.isError && JSON.parse(one.content[0].text).includes("scroll@window"), "the one-shot browser runs it", one.content[0].text);
+  const withSession = await evaluateScriptTool({ session_id: plain.session_id, init_script: INIT, script: "return 1" }).then(() => "", (e) => e.message);
+  check(/open_session/.test(withSession), "with session_id it's refused", withSession);
   const oneBad = await evaluateScriptTool({ url: `${BASE}/`, init_script: "}", script: "return 1" }).then(() => null, (e) => e.message);
   check(oneBad?.startsWith("init_script doesn't parse"), "the one-shot browser refuses a script that doesn't parse", oneBad);
 } finally {

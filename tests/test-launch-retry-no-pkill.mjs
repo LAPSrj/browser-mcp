@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A failed launch must not kill other browsers on the machine.
 //
-// launchSession retries a failed launch. It used to run
+// launchBrowser (every session and one-shot browser) retries a failed launch. It used to run
 // `pkill -f chrome-headless-shell` between attempts, which killed every
 // headless Chromium on the machine, including the browsers of other
 // browser-mcp servers. This test keeps an unrelated headless Chromium open,
@@ -17,7 +17,7 @@ import { chromium } from "playwright";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, "..", "dist");
-const { launchSession, setLaunchConfig } = await import(pathToFileURL(path.join(dist, "utils/browser.js")).href);
+const { launchBrowser, setLaunchConfig } = await import(pathToFileURL(path.join(dist, "utils/browser.js")).href);
 
 let failures = 0;
 function check(cond, label, detail) {
@@ -54,7 +54,7 @@ try {
   };
   let error;
   try {
-    await launchSession({ browser: "chromium" });
+    await launchBrowser("chromium");
   } catch (e) {
     error = e;
   }
@@ -74,7 +74,7 @@ try {
   };
   error = undefined;
   try {
-    await launchSession({ browser: "chromium" });
+    await launchBrowser("chromium");
   } catch (e) {
     error = e;
   }

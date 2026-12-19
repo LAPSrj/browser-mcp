@@ -2,8 +2,8 @@
 // Tool behaviors that cost agents extra calls or context, checked through the
 // MCP server over an in-memory transport. Launches Playwright Chromium.
 //
-// 1. element_screenshot inline_image:false returns only the saved path.
-// 2. A selector matching several elements gives a short strict-mode error.
+// 1. screenshot with a selector: inline_image:false returns only the saved path.
+// 2. A selector matching several elements captures the first and says how many matched.
 // 3. A click on a covered element fails in ~5 s and names the cover; a slow
 //    element still gets clicked, once.
 // 4. press_key takes a key sequence and reports focus after each key.
@@ -48,32 +48,30 @@ const html = (body) => `data:text/html,${encodeURIComponent(body)}`;
 
 try {
   // -------------------------------------------------------------------------
-  console.log("1. element_screenshot inline_image");
+  console.log("1. screenshot inline_image");
   {
     const url = html('<div id="box" style="width:50px;height:50px;background:red"></div>');
-    const withImage = await client.callTool({ name: "element_screenshot", arguments: { url, selector: "#box" } });
+    const withImage = await client.callTool({ name: "screenshot", arguments: { url, selector: "#box" } });
     check(withImage.content.some((c) => c.type === "image"), "default still returns the image", withImage.content.map((c) => c.type));
 
     const pathOnly = await client.callTool({
-      name: "element_screenshot",
+      name: "screenshot",
       arguments: { url, selector: "#box", inline_image: false },
     });
     const text = pathOnly.content.map((c) => c.text ?? "").join("\n");
-    const saved = text.match(/Saved: (.+\.png)/)?.[1];
+    const saved = JSON.parse(pathOnly.content[0].text).path;
     check(!pathOnly.isError && pathOnly.content.every((c) => c.type === "text"), "inline_image:false returns text only", pathOnly.content);
     check(saved && fs.existsSync(saved), "the PNG is still saved", text);
   }
 
   // -------------------------------------------------------------------------
-  console.log("2. strict-mode error is short");
+  console.log("2. a selector with several matches");
   {
-    const links = Array.from({ length: 8 }, (_, i) => `<a href="#">${"long text ".repeat(40)}${i}</a>`).join("");
+    const links = Array.from({ length: 8 }, (_, i) => `<a href="#" style="display:block">${"long text ".repeat(4)}${i}</a>`).join("");
     const url = html(links);
-    const shot = await client.callTool({ name: "element_screenshot", arguments: { url, selector: "a" } });
-    const text = shot.content[0]?.text ?? "";
-    check(shot.isError && /resolved to 8 elements/.test(text), "error names the match count", text);
-    check(/… 5 more/.test(text) && /nth=0/.test(text), "lists 3 matches, the rest as a count, and a hint", text);
-    check(text.length < 900 && !/\x1b\[/.test(text), `error is short (${text.length} chars) with no ANSI codes`, text);
+    const shot = await client.callTool({ name: "screenshot", arguments: { url, selector: "a", inline_image: false } });
+    const body = shot.isError ? null : JSON.parse(shot.content[0].text);
+    check(!shot.isError && body.match_count === 8, "captures the first match and reports match_count 8", shot.content);
   }
 
   // -------------------------------------------------------------------------
@@ -130,20 +128,22 @@ try {
     const sid = JSON.parse(open.content[0].text).session_id;
 
     const seq = await client.callTool({ name: "press_key", arguments: { session_id: sid, keys: ["Tab", "Tab", "Tab", "Shift+Tab"] } });
-    const text = seq.content[0]?.text ?? "";
+    const pressed = seq.isError ? [] : JSON.parse(seq.content[0].text).pressed;
     check(
-      !seq.isError &&
-        /^Pressed 4 keys:/.test(text) &&
-        /1\. Tab → focus: a#home "Home"/.test(text) &&
-        /2\. Tab → focus: button "Open menu"/.test(text) &&
-        /3\. Tab → focus: input#q "Search"/.test(text) &&
-        /4\. Shift\+Tab → focus: button "Open menu"/.test(text),
+      JSON.stringify(pressed) ===
+        JSON.stringify([
+          { key: "Tab", focus: 'a#home "Home"' },
+          { key: "Tab", focus: 'button "Open menu"' },
+          { key: "Tab", focus: 'input#q "Search"' },
+          { key: "Shift+Tab", focus: 'button "Open menu"' },
+        ]),
       "one call walks the focus order",
-      text,
+      seq.content,
     );
 
     const single = await client.callTool({ name: "press_key", arguments: { session_id: sid, key: "Tab", selector: "#home" } });
-    check(/^Pressed Tab → focus: button "Open menu"$/.test(single.content[0]?.text ?? ""), "single key still works, with focus", single.content);
+    const one = single.isError ? null : JSON.parse(single.content[0].text);
+    check(one?.pressed?.[0]?.focus === 'button "Open menu"' && one?.match_count === 1, "single key still works, with focus", single.content);
 
     const both = await client.callTool({ name: "press_key", arguments: { session_id: sid, key: "Tab", keys: ["Tab"] } });
     check(both.isError && /exactly one of key or keys/.test(both.content[0].text), "key and keys together is an error", both.content);

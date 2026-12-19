@@ -162,6 +162,23 @@ export async function locateWhenPresent(page: Page, selector: string, timeout: n
   }
 }
 
+/**
+ * The first element `selector` matches, on the page or in an iframe, and how
+ * many match. Waits up to `timeout` ms for one to appear; throws when none does.
+ */
+export async function locateFirst(
+  page: Page,
+  selector: string,
+  timeout = 30000,
+): Promise<Located & { match_count: number }> {
+  const found = await locateWhenPresent(page, selector, timeout);
+  const match_count = await found.locator.count();
+  if (match_count === 0) {
+    throw new Error(`Nothing matches ${selector} on the page or in its iframes (waited ${timeout} ms).`);
+  }
+  return { locator: found.locator.first(), selector: found.selector, match_count };
+}
+
 /** " (found inside an iframe as `X`)" when locate() used a frame prefix. */
 export function frameNote(asked: string, used: string): string {
   return asked === used ? "" : ` (found inside an iframe as \`${used}\`; use that selector next time)`;

@@ -5,7 +5,7 @@ import type {
   PluginConfigSchema,
 } from "../types.js";
 import { getSharedWpSites, assertCanWrite } from "../wp/sites.js";
-import { BACKGROUND_PATTERN, BACKGROUND_DESC } from "../../utils/flatten-alpha.js";
+import { compareSideSchema, diffOptionFields, paddingSchema } from "../../utils/schemas.js";
 import { createInsertBlockHandler } from "./tools/insert-block.js";
 import { createGetBlocksHandler } from "./tools/get-blocks.js";
 import { createScreenshotBlockHandler } from "./tools/screenshot-block.js";
@@ -14,8 +14,8 @@ import { createPublishHandler } from "./tools/publish.js";
 import { createClearBlocksHandler } from "./tools/clear-blocks.js";
 import { createBlockHtmlHandler } from "./tools/block-html.js";
 import { createInspectToolbarHandler } from "./tools/inspect-toolbar.js";
-import { createCompareBlockHandler } from "./tools/compare-block.js";
 import { createEvaluateHandler } from "./tools/evaluate.js";
+import { gutenbergTargetFields } from "./utils/session.js";
 import {
   insertBlock,
   selectBlock,
@@ -28,17 +28,17 @@ import {
 } from "./utils/wp-data.js";
 import type { Page } from "playwright";
 
-// Recursive schema for an InnerBlocks tree node — { name, attributes?, innerBlocks? }.
+// Recursive schema for an InnerBlocks tree node — { name, attributes?, inner_blocks? }.
 type InnerBlockNode = {
   name: string;
   attributes?: Record<string, unknown>;
-  innerBlocks?: InnerBlockNode[];
+  inner_blocks?: InnerBlockNode[];
 };
 const innerBlockSchema: z.ZodType<InnerBlockNode> = z.lazy(() =>
   z.object({
     name: z.string().describe('e.g. "core/paragraph"'),
     attributes: z.record(z.string(), z.unknown()).optional(),
-    innerBlocks: z.array(innerBlockSchema).optional(),
+    inner_blocks: z.array(innerBlockSchema).optional(),
   }),
 );
 
@@ -72,23 +72,28 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
 
     // --- Tools ---
 
-    // Shared session_id schema — opt into a persistent open_session()-owned
-    // page rather than spinning a per-call ephemeral browser. Lets multi-call
-    // flows (clear → block_html → check) share editor state instead of each
-    // tool re-navigating from scratch.
-    const sessionIdSchema = z.string().optional().describe(
-      "open_session id. The tool runs on the session's active page. Omit it to run in a one-shot browser. " +
-      "A tool that visits the frontend brings the page back to the editor, in the rendering mode it had, before returning.",
-    );
+    // Every tool runs on a session tab (session_id and/or tab_id) or in a
+    // one-shot browser logged in to the site, and goes to the post's editor itself.
+    const target = gutenbergTargetFields();
 
     const siteSchema = z.string().optional().describe(
       `Site name (case-insensitive): ${siteNames}. ` +
-      "Default: the session_id page's site if configured, else the first site.",
+      "Default: the site of the session tab's page if configured, else the first site.",
     );
 
     const allowWriteSchema = z.boolean().optional().describe(
       "Required (true) to save on a site with WP_REQUIRE_ALLOW_WRITE set; other sites always allow saves. Default false.",
     );
+
+    const blockTarget = {
+      block_index: z.number().optional().describe("Top-level index, 0-based (default 0)"),
+      client_id: z.string().optional(),
+      block_path: z.array(z.number()).optional().describe("Nested block path, e.g. [0, 1]"),
+    };
+    const frontendSelectorSchema = z.string().optional().describe(
+      "The block on the frontend, in any selector syntax. Default: found from the block's classes",
+    );
+    const outputDirSchema = z.string().optional().describe(`Default "${defaultOutputDir}"`);
 
     ctx.registerTool({
       name: "insert_block",
@@ -108,92 +113,67 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
         ),
         save: z.boolean().optional().describe("Save the post (default false)"),
         screenshot: z.boolean().optional().describe("Editor screenshot after insert (default true)"),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default {width:1280, height:720}"),
-        outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-        session_id: sessionIdSchema,
+        output_dir: outputDirSchema,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createInsertBlockHandler(ctx.core, sites, defaultOutputDir),
+      handler: createInsertBlockHandler(sites, defaultOutputDir),
     });
 
     ctx.registerTool({
       name: "get_blocks",
       description:
-        "List a post's blocks in the editor: clientId, name, attributes, validity, inner block count.",
+        "List a post's blocks in the editor: client_id, name, attributes, is_valid, inner_block_count.",
       schema: {
         post_id: z.number(),
-        include_inner: z.boolean().optional().describe("Include nested blocks recursively (default false)"),
-        session_id: sessionIdSchema,
+        include_inner: z.boolean().optional().describe("Include nested blocks recursively, as inner_blocks (default false)"),
+        ...target,
         site: siteSchema,
       },
-      handler: createGetBlocksHandler(ctx.core, sites),
+      handler: createGetBlocksHandler(sites),
     });
 
     ctx.registerTool({
       name: "screenshot_block",
       description:
-        "Screenshot one block in the editor and/or on the frontend.",
+        "Capture one block in the editor and/or on the frontend. With expected (a PNG, or a live page such as a static build or " +
+        "another site), the frontend capture is pixel-compared with it, and the result has the same diff fields as compare.",
       schema: {
         post_id: z.number(),
-        block_index: z.number().optional().describe("Top-level index, 0-based (default 0)"),
-        client_id: z.string().optional(),
-        block_path: z.array(z.number()).optional().describe("Nested block path, e.g. [0, 1]"),
-        context: z.enum(["editor", "frontend", "both"]).optional().describe('Default "editor"'),
+        ...blockTarget,
+        block_anchor: z.string().optional().describe("Block anchor attribute; stable on pages with many blocks"),
+        context: z.enum(["editor", "frontend", "both"]).optional().describe('Default "editor", or "frontend" with expected'),
         save_before_frontend: z.boolean().optional().describe("Publish and save before the frontend capture (default true)"),
         hide_editor_chrome: z.boolean().optional().describe("Deselect and hide editor UI (default false)"),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default {width:1280, height:720}"),
-        outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-        frontend_selector: z.string().optional().describe("CSS selector for the block on the frontend"),
-        frontend_padding: z.number().optional().describe("px around the block (default 0)"),
-        frontend_crop: z.boolean().optional().describe("Clip to the block (default true)"),
-        session_id: sessionIdSchema,
+        output_dir: outputDirSchema,
+        frontend_selector: frontendSelectorSchema,
+        frontend_padding: paddingSchema.describe(
+          "px added around the frontend block: one number for every side, or {top, right, bottom, left}; negative values shrink the box (default 0)",
+        ),
+        frontend_crop: z.boolean().optional().describe("Capture only the block on the frontend (default true); false captures the whole page"),
+        expected: compareSideSchema().optional().describe(
+          "What the frontend capture should look like: { image } for a PNG, or a live page ({ url } / { session_id } / { tab_id }) with selector, padding, a clip or full_page. Its masks apply to both images",
+        ),
+        ...diffOptionFields,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createScreenshotBlockHandler(ctx.core, sites, defaultOutputDir),
+      handler: createScreenshotBlockHandler(sites, defaultOutputDir),
     });
 
     ctx.registerTool({
       name: "inspect_toolbar",
       description:
-        "Select a block and list its toolbar buttons: label, aria-label, pressed, expanded, disabled, icon.",
+        "Select a block and list its toolbar buttons: label, aria_label, aria_pressed, aria_expanded, disabled, has_icon.",
       schema: {
         post_id: z.number(),
-        block_index: z.number().optional().describe("Top-level index, 0-based"),
-        client_id: z.string().optional(),
-        block_path: z.array(z.number()).optional().describe("Nested block path, e.g. [0, 1]"),
-        session_id: sessionIdSchema,
+        ...blockTarget,
+        ...target,
         site: siteSchema,
       },
-      handler: createInspectToolbarHandler(ctx.core, sites),
-    });
-
-    ctx.registerTool({
-      name: "compare_block",
-      description:
-        "Pixel-compare a block's frontend rendering, clipped to its box, with a reference PNG.",
-      schema: {
-        post_id: z.number(),
-        referenceImage: z.string().describe("Reference PNG path"),
-        block_index: z.number().optional().describe("Top-level index, 0-based"),
-        client_id: z.string().optional(),
-        block_path: z.array(z.number()).optional().describe("Nested block path, e.g. [0, 1]"),
-        block_anchor: z.string().optional().describe("Block anchor attribute; stable on multi-block pages"),
-        frontend_selector: z.string().optional().describe("CSS selector for the block on the frontend"),
-        frontend_padding: z.number().optional().describe("px around the block (default 0)"),
-        save_before_frontend: z.boolean().optional().describe("Publish and save first (default true)"),
-        mode: z.enum(["precise", "design"]).optional().describe('Default "design"'),
-        threshold: z.number().optional().describe("Per-pixel threshold 0-1"),
-        maxDiffPercent: z.number().optional().describe("Default 5"),
-        background: z.string().regex(BACKGROUND_PATTERN).optional().describe(BACKGROUND_DESC),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional(),
-        outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-        session_id: sessionIdSchema,
-        site: siteSchema,
-        allow_write: allowWriteSchema,
-      },
-      handler: createCompareBlockHandler(ctx.core, sites, defaultOutputDir),
+      handler: createInspectToolbarHandler(sites),
     });
 
     ctx.registerTool({
@@ -205,12 +185,11 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
       schema: {
         post_id: z.number(),
         script: z.string().describe("Body of an async function: `await` works, use `return` to yield a value"),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default {width:1280, height:720}"),
-        waitForEditor: z.boolean().optional().describe("Wait for wp.data and the editor canvas (default true)"),
-        session_id: sessionIdSchema,
+        wait_for_editor: z.boolean().optional().describe("Wait for wp.data and the editor canvas (default true)"),
+        ...target,
         site: siteSchema,
       },
-      handler: createEvaluateHandler(ctx.core, sites),
+      handler: createEvaluateHandler(sites),
     });
 
     ctx.registerTool({
@@ -224,28 +203,27 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
         block_name: z.string().describe('e.g. "my-plugin/my-block"'),
         attributes: z.record(z.string(), z.unknown()).optional(),
         inner_blocks: z.array(innerBlockSchema).optional(),
-        frontend_selector: z.string().optional().describe("CSS selector for the block on the frontend"),
-        viewport: z.object({ width: z.number(), height: z.number() }).optional(),
-        outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-        session_id: sessionIdSchema,
+        frontend_selector: frontendSelectorSchema,
+        output_dir: outputDirSchema,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createCheckBlockHandler(ctx.core, sites, defaultOutputDir),
+      handler: createCheckBlockHandler(sites, defaultOutputDir),
       resultFile: true,
     });
 
     ctx.registerTool({
       name: "publish",
-      description: "Save or publish a WordPress post via the Gutenberg editor.",
+      description: "Save or publish a WordPress post via the Gutenberg editor. Skips the save when the post already has the status and no unsaved changes.",
       schema: {
         post_id: z.number(),
         status: z.enum(["publish", "draft", "pending", "private"]).optional().describe('Default "publish"'),
-        session_id: sessionIdSchema,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createPublishHandler(ctx.core, sites),
+      handler: createPublishHandler(sites),
     });
 
     ctx.registerTool({
@@ -266,7 +244,7 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
           "Without client_id, block_path or block_index: the first block with this name, depth-first (template parts included). " +
           "With one of them: must match that block's name, or the call fails",
         ),
-        frontend_selector: z.string().optional().describe("CSS selector for the block on the frontend"),
+        frontend_selector: frontendSelectorSchema,
         save_before_frontend: z.boolean().optional().describe("Publish and save first (default true)"),
         source: z.enum(["auto", "template", "post_content"]).optional().describe(
           "Block tree to find the target in. \"auto\" (default): the parsed post body on block-theme posts, else the editor tree. " +
@@ -284,11 +262,11 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
           'Block namespaces to compare (e.g. ["acme"]). Blocks from other namespaces inside the target become <ignored-block name="…"> on both sides, ' +
           "holding the listed-namespace blocks that were inside them, and are counted in ignored_blocks. The target block is always compared",
         ),
-        session_id: sessionIdSchema,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createBlockHtmlHandler(ctx.core, sites),
+      handler: createBlockHtmlHandler(sites),
       resultFile: true,
     });
 
@@ -299,11 +277,11 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
       schema: {
         post_id: z.number(),
         skip_save: z.boolean().optional().describe("Don't save (default false)"),
-        session_id: sessionIdSchema,
+        ...target,
         site: siteSchema,
         allow_write: allowWriteSchema,
       },
-      handler: createClearBlocksHandler(ctx.core, sites),
+      handler: createClearBlocksHandler(sites),
     });
 
     // --- Custom actions (usable in any tool's actions[] array) ---

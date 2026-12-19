@@ -1,10 +1,13 @@
 import { PNG } from "pngjs";
+import type { Page } from "playwright";
+import { resolveLocator } from "./locator.js";
 
 export interface IgnoreElement {
   selector: string;
   mode: "invisible" | "position-only";
 }
 
+/** A masked area. collectPageMasks returns page px; image regions are image px. */
 export interface MaskRegion {
   x: number;
   y: number;
@@ -15,51 +18,56 @@ export interface MaskRegion {
 }
 
 export interface MaskOptions {
-  ignoreImages?: boolean;
-  ignoreBackgrounds?: boolean;
-  ignoreAllImages?: boolean;
-  ignoreText?: boolean;
-  ignoreElements?: IgnoreElement[];
+  ignore_images?: boolean;
+  ignore_backgrounds?: boolean;
+  ignore_all_images?: boolean;
+  ignore_text?: boolean;
+  ignore_elements?: IgnoreElement[];
 }
 
-export async function collectMaskRegions(
-  page: any,
-  options: MaskOptions,
-): Promise<MaskRegion[]> {
-  const {
-    ignoreImages,
-    ignoreBackgrounds,
-    ignoreAllImages,
-    ignoreText,
-    ignoreElements,
-  } = options;
+export function hasPageMasks(o: MaskOptions): boolean {
+  return !!(o.ignore_images || o.ignore_backgrounds || o.ignore_all_images || o.ignore_text || o.ignore_elements?.length);
+}
 
-  const allIgnores: IgnoreElement[] = [...(ignoreElements ?? [])];
-  if (ignoreImages || ignoreAllImages) {
-    allIgnores.push({ selector: "img", mode: "position-only" });
+/**
+ * The areas a live page's mask options cover, in CSS px from the page's
+ * top-left (so they don't depend on the scroll position). ignore_elements
+ * take any selector syntax, iframes included; every match is masked.
+ */
+export async function collectPageMasks(page: Page, options: MaskOptions): Promise<MaskRegion[]> {
+  const ignoreImages = options.ignore_images || options.ignore_all_images;
+  const needBackgrounds = options.ignore_backgrounds || options.ignore_all_images;
+  const ignoreText = !!options.ignore_text;
+  const ignoreElements = options.ignore_elements ?? [];
+  if (!ignoreImages && !needBackgrounds && !ignoreText && ignoreElements.length === 0) return [];
+
+  const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
+  const regions: MaskRegion[] = [];
+  for (const ig of ignoreElements) {
+    for (const el of await resolveLocator(page, ig.selector).all()) {
+      const box = await el.boundingBox().catch(() => null);
+      if (box && box.width > 0 && box.height > 0) {
+        regions.push({ x: box.x + scroll.x, y: box.y + scroll.y, width: box.width, height: box.height, mode: ig.mode, reason: ig.selector });
+      }
+    }
   }
 
-  const needBackgrounds = ignoreBackgrounds || ignoreAllImages;
-
-  if (allIgnores.length === 0 && !needBackgrounds && !ignoreText) return [];
-
-  const selectors = allIgnores.map((e) => e.selector);
   const result: {
-    bySelector: Array<Array<{ x: number; y: number; width: number; height: number }>>;
+    images: Array<{ x: number; y: number; width: number; height: number }>;
     backgrounds: Array<{ x: number; y: number; width: number; height: number }>;
     texts: Array<{ x: number; y: number; width: number; height: number }>;
   } = await page.evaluate(
-    (args: { sels: string[]; findBackgrounds: boolean; findText: boolean }) => {
-      const bySelector = args.sels.map((sel: string) => {
-        const results: Array<{ x: number; y: number; width: number; height: number }> = [];
-        document.querySelectorAll(sel).forEach((el: Element) => {
+    (args: { findImages: boolean; findBackgrounds: boolean; findText: boolean }) => {
+      const sx = window.scrollX;
+      const sy = window.scrollY;
+      const box = (r: DOMRect) => ({ x: r.x + sx, y: r.y + sy, width: r.width, height: r.height });
+      const images: Array<{ x: number; y: number; width: number; height: number }> = [];
+      if (args.findImages) {
+        document.querySelectorAll("img").forEach((el: Element) => {
           const rect = el.getBoundingClientRect();
-          if (rect.width > 0 && rect.height > 0) {
-            results.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-          }
+          if (rect.width > 0 && rect.height > 0) images.push(box(rect));
         });
-        return results;
-      });
+      }
 
       const backgrounds: Array<{ x: number; y: number; width: number; height: number }> = [];
       if (args.findBackgrounds) {
@@ -67,9 +75,7 @@ export async function collectMaskRegions(
           const style = getComputedStyle(el);
           if (style.backgroundImage && style.backgroundImage !== "none") {
             const rect = el.getBoundingClientRect();
-            if (rect.width > 0 && rect.height > 0) {
-              backgrounds.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-            }
+            if (rect.width > 0 && rect.height > 0) backgrounds.push(box(rect));
           }
         });
       }
@@ -94,34 +100,28 @@ export async function collectMaskRegions(
           const rects = range.getClientRects();
           for (let i = 0; i < rects.length; i++) {
             const r = rects[i];
-            if (r.width > 0 && r.height > 0) {
-              texts.push({ x: r.x, y: r.y, width: r.width, height: r.height });
-            }
+            if (r.width > 0 && r.height > 0) texts.push(box(r));
           }
         }
       }
 
-      return { bySelector, backgrounds, texts };
+      return { images, backgrounds, texts };
     },
-    { sels: selectors, findBackgrounds: !!needBackgrounds, findText: !!ignoreText },
+    { findImages: !!ignoreImages, findBackgrounds: !!needBackgrounds, findText: ignoreText },
   );
 
-  const regions: MaskRegion[] = [];
-  for (let i = 0; i < allIgnores.length; i++) {
-    for (const box of result.bySelector[i]) {
-      regions.push({ ...box, mode: allIgnores[i].mode });
-    }
-  }
-  for (const box of result.backgrounds) {
-    regions.push({ ...box, mode: "position-only" });
-  }
+  for (const b of result.images) regions.push({ ...b, mode: "position-only", reason: "ignore_images" });
+  for (const b of result.backgrounds) regions.push({ ...b, mode: "position-only", reason: "ignore_backgrounds" });
   // Text masks use position-only so the presence and location of a text run
   // is still verified — only glyph-interior pixels are hidden. A layout
   // regression that moves or resizes the text will still surface.
-  for (const box of result.texts) {
-    regions.push({ ...box, mode: "position-only", reason: "ignoreText" });
-  }
+  for (const b of result.texts) regions.push({ ...b, mode: "position-only", reason: "ignore_text" });
   return regions;
+}
+
+/** Page-px regions moved into an image whose top-left pixel is at `origin` on the page. */
+export function regionsInImage(regions: MaskRegion[], origin: { x: number; y: number }): MaskRegion[] {
+  return regions.map((r) => ({ ...r, x: r.x - origin.x, y: r.y - origin.y }));
 }
 
 export interface CoverageBounds {

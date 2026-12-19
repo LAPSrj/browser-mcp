@@ -6,11 +6,10 @@ import { checkName, runWatchCli } from "./core/watches.js";
 import { runWatcher } from "./core/watcher.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { loadPlugins } from "./plugins/loader.js";
-import { launchSession, closeSession } from "./utils/browser.js";
 import { navigateTo } from "./utils/navigate.js";
 import { runActions, setCustomActionHandlers } from "./utils/actions.js";
 import { saveFile, generateFilename } from "./utils/file.js";
-import { resolveUrl } from "./utils/url.js";
+import { resolveUrl, setBaseUrl } from "./utils/url.js";
 import { createPreviewBuffer } from "./utils/resize.js";
 import { sessionManager } from "./core/sessions.js";
 import type { CoreUtils } from "./plugins/types.js";
@@ -19,15 +18,10 @@ import type { PluginRegistry } from "./plugins/registry.js";
 /** Shared bootstrap: load config, load plugins, wire custom action handlers. */
 async function bootstrap(): Promise<{ config: ServerConfig; registry: PluginRegistry }> {
   const config = loadConfig();
+  // Plugins build their url descriptions while they register.
+  setBaseUrl(config.baseUrl);
 
   const coreUtils: CoreUtils = {
-    launchSession,
-    closeSession,
-    getSessionPage: (session_id, tab_id) => {
-      const page = sessionManager.getPage(session_id, tab_id);
-      sessionManager.touch(session_id);
-      return page;
-    },
     listSessions: () => sessionManager.list(),
     navigateTo,
     runActions,
@@ -65,7 +59,7 @@ async function main() {
     // Load plugins so plugin tools (e.g. gutenberg_*) are also runnable via CLI.
     const { config, registry } = await bootstrap();
     try {
-      await runCli(args, registry, config.outputDir);
+      await runCli(args, registry, config);
     } finally {
       await registry.destroyAll();
     }

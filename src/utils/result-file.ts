@@ -10,9 +10,10 @@ import { saveFile } from "./file.js";
  * that file, joined by newlines, so the file holds exactly the text the tool
  * would have returned inline. The text parts are then replaced by one line:
  *
- *   Result written to <absolute path> (<bytes> bytes, sha256 <hex>). <summary>
+ *   Result written to <absolute path> (<bytes> bytes, sha256 <hex>). <summary> The file has <n> notes after the result.
  *
- * `<summary>` is the tool's optional `_summary` string. Image parts stay
+ * `<summary>` is the tool's optional `_summary` string, and the notes sentence
+ * appears only when the result has notes. Image parts stay
  * inline. Error results stay inline and write no file, so the caller sees the
  * error directly.
  */
@@ -37,9 +38,12 @@ export async function applyResultPath(result: any, resultPath: string | undefine
   const absPath = await saveFile(path.resolve(resultPath), body);
   const bytes = Buffer.byteLength(body);
   const sha256 = createHash("sha256").update(body).digest("hex");
+  // The main result is the first text part; every later one is a note.
+  const notes = texts.length - 1;
   const line =
     `Result written to ${absPath} (${bytes} bytes, sha256 ${sha256}).` +
-    (typeof summary === "string" && summary ? ` ${summary}` : "");
+    (typeof summary === "string" && summary ? ` ${summary}` : "") +
+    (notes > 0 ? ` The file has ${notes} note${notes === 1 ? "" : "s"} after the result.` : "");
 
   return {
     ...rest,

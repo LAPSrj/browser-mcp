@@ -1,54 +1,23 @@
-import type { CoreUtils, ToolResponse } from "../../types.js";
-import { siteAuthHook, type WpSites } from "../../wp/sites.js";
+import type { WpSites } from "../../wp/sites.js";
 import { resolveToolSite } from "../utils/site.js";
 import { navigateToEditor, checkEditorError } from "../utils/editor.js";
 import { getBlocks } from "../utils/wp-data.js";
-import { resolveGutenbergSession } from "../utils/session.js";
+import { withGutenbergTarget, type GutenbergTargetParams } from "../utils/session.js";
+import { err, json, type ToolResult } from "../../../utils/result.js";
 
-export function createGetBlocksHandler(
-  core: CoreUtils,
-  sites: WpSites,
-) {
-  return async (params: {
+export function createGetBlocksHandler(sites: WpSites) {
+  return async (params: GutenbergTargetParams & {
     post_id: number;
     include_inner?: boolean;
-    session_id?: string;
     site?: string;
-  }): Promise<ToolResponse> => {
-    const { post_id, include_inner = false, session_id } = params;
-
-    const site = resolveToolSite(core, sites, params);
-    const resolved = await resolveGutenbergSession(core, {
-      session_id,
-      toolName: "gutenberg_get_blocks",
-      sessionHooks: [siteAuthHook(site)],
+  }): Promise<ToolResult> => {
+    const { post_id, include_inner = false } = params;
+    const site = resolveToolSite(sites, params);
+    return withGutenbergTarget(params, { tool: "wp-gutenberg_get_blocks", site, post_id }, async ({ target }) => {
+      await navigateToEditor(target.page, post_id, site, sites);
+      const editorError = await checkEditorError(target.page);
+      if (editorError) return err(`Editor error: ${editorError}`);
+      return json(await getBlocks(target.page, include_inner));
     });
-
-    try {
-      await navigateToEditor(resolved.page, post_id, site, sites);
-
-      const editorError = await checkEditorError(resolved.page);
-      if (editorError) {
-        return {
-          content: [{ type: "text", text: `Editor error: ${editorError}` }],
-          isError: true,
-        };
-      }
-
-      const blocks = await getBlocks(resolved.page, include_inner);
-
-      const response: ToolResponse = {
-        content: [{
-          type: "text",
-          text: blocks.length > 0
-            ? JSON.stringify(blocks, null, 2)
-            : "No blocks in editor.",
-        }],
-      };
-      if (resolved.warnings.length > 0) response._warnings = resolved.warnings;
-      return response;
-    } finally {
-      await resolved.cleanup();
-    }
   };
 }

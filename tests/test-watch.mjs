@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Page watches: watch_page / list_watches / unwatch_page and the
+// Page watches: the watches tool (actions watch / list / unwatch) and the
 // `browser-mcp watch` / `unwatch` commands, against a local chat page whose
 // messages, title, status, notifications and login come from the test server.
 //
@@ -148,15 +148,15 @@ try {
     await call("navigate", { session_id: sid, url: `${base}/chat` });
     await sessionManager.getPage(sid).waitForSelector("#me");
 
-    const bad = await call("watch_page", { session_id: sid, name: "chat", selector: "role=listitem" });
+    const bad = await call("watches", { action: "watch", session_id: sid, name: "chat", selector: "role=listitem" });
     check(bad.isError && /must be CSS/.test(bad.body), "a non-CSS selector is refused", bad.body);
-    const badLogin = await call("watch_page", { session_id: sid, name: "chat", selector: "#msgs .text", logged_in_selector: "#nope" });
+    const badLogin = await call("watches", { action: "watch", session_id: sid, name: "chat", selector: "#msgs .text", logged_in_selector: "#nope" });
     check(badLogin.isError && /isn't on/.test(badLogin.body), "a logged_in_selector missing now is refused", badLogin.body);
 
-    const w = await call("watch_page", { session_id: sid, name: "chat", selector: "#msgs .text", logged_in_selector: "#me" });
-    check(!w.isError && w.body.matched === 2, "watch_page matches the 2 messages", w.body);
-    check(w.body.watcher?.started && w.body.watcher.pid && !w.body.watcher.error, "watch_page starts the watcher", w.body.watcher);
-    check(w.body.command === "browser-mcp watch --name=chat", "watch_page returns the command", w.body.command);
+    const w = await call("watches", { action: "watch", session_id: sid, name: "chat", selector: "#msgs .text", logged_in_selector: "#me" });
+    check(!w.isError && w.body.matched === 2, "watches watch matches the 2 messages", w.body);
+    check(w.body.watcher?.started && w.body.watcher.pid && !w.body.watcher.error, "watches watch starts the watcher", w.body.watcher);
+    check(w.body.command === "browser-mcp watch --name=chat", "watches watch returns the command", w.body.command);
     check(existsSync(watchPaths("chat").storage), "the session's cookies are saved with the watch");
 
     let r = await cli("watch", "--name=chat");
@@ -198,30 +198,30 @@ try {
     check(!/Started/.test(r1.stderr + r2.stderr), "two runs at once don't start a second watcher", r1.stderr + r2.stderr);
 
     console.log("  (value watch and title-only watch)");
-    const vw = await call("watch_page", { session_id: sid, name: "status", selector: "#status", mode: "value" });
+    const vw = await call("watches", { action: "watch", session_id: sid, name: "status", selector: "#status", mode: "value" });
     check(!vw.isError && vw.body.value === "Processing", "value watch reads the current value", vw.body);
     site.status = "Shipped";
     r = await waitFor("status");
     const ch = r.events.find((e) => e.type === "changed");
     check(ch?.from === "Processing" && ch?.to === "Shipped", "value change reports from/to", r);
 
-    const tw = await call("watch_page", { session_id: sid, name: "titles" });
+    const tw = await call("watches", { action: "watch", session_id: sid, name: "titles" });
     check(!tw.isError && tw.body.title === "(1) Chat", "title-only watch", tw.body);
     site.title = "(2) Chat";
     r = await waitFor("titles");
     const t = r.events.find((e) => e.type === "title");
     check(t?.from === "(1) Chat" && t?.to === "(2) Chat", "title change is reported", r);
 
-    const sw = await call("watch_page", { session_id: sid, name: "shadow", selector: ".stext" });
+    const sw = await call("watches", { action: "watch", session_id: sid, name: "shadow", selector: ".stext" });
     check(!sw.isError && sw.body.matched === site.messages.length, "the selector matches inside a shadow root", sw.body);
     site.messages.push("in the shadow");
     r = await waitFor("shadow");
     check(added(r).join() === "in the shadow", "a new message inside a shadow root is reported", r);
-    await call("unwatch_page", { name: "shadow" });
+    await call("watches", { action: "unwatch", name: "shadow" });
     await cli("watch", "--name=chat"); // read past "in the shadow" on the chat watch
 
-    const list = await call("list_watches", {});
-    check(list.body.map((x) => x.name).join() === "chat,status,titles" && list.body.every((x) => x.running), "list_watches shows 3 running watches", list.body);
+    const list = await call("watches", { action: "list" });
+    check(list.body.map((x) => x.name).join() === "chat,status,titles" && list.body.every((x) => x.running), "watches list shows 3 running watches", list.body);
 
     console.log("  (logging out; the watch ends 15s after #me disappears)");
     const pidBeforeLogout = pidOf("chat");
@@ -238,15 +238,15 @@ try {
     check(r.verdict === "NONE" && r.code === 0, "after logging back in, the next run restarts it with nothing new", r);
 
     const pidChat = pidOf("chat");
-    const un = await call("unwatch_page", { name: "chat" });
-    check(un.body.removed && un.body.stopped && !existsSync(watchPaths("chat").dir), "unwatch_page deletes the watch", un.body);
-    check(!alive(pidChat), "unwatch_page stops the watcher");
+    const un = await call("watches", { action: "unwatch", name: "chat" });
+    check(un.body.removed && un.body.stopped && !existsSync(watchPaths("chat").dir), "watches unwatch deletes the watch", un.body);
+    check(!alive(pidChat), "watches unwatch stops the watcher");
     const pidStatus = pidOf("status");
     r = await cli("unwatch", "--name=status");
     check(r.code === 0 && !alive(pidStatus) && !existsSync(watchPaths("status").dir), "browser-mcp unwatch deletes the watch", r);
     r = await cli("watch", "--name=chat");
     check(r.verdict === "ERROR" && r.code === 1 && /No watch named "chat"/.test(r.stderr), "a deleted watch is an error", r);
-    await call("unwatch_page", { name: "titles" });
+    await call("watches", { action: "unwatch", name: "titles" });
   } finally {
     await sessionManager.close(sid).catch(() => {});
   }
@@ -277,14 +277,14 @@ try {
 
       const tmpProfile = await call("open_session", { attach_cdp: true });
       try {
-        const refuse = await call("watch_page", { session_id: tmpProfile.body.session_id, name: "edge", selector: "#msgs .text" });
+        const refuse = await call("watches", { action: "watch", session_id: tmpProfile.body.session_id, name: "edge", selector: "#msgs .text" });
         check(refuse.isError && /temporary profile/.test(refuse.body), "a session on a temporary profile is refused", refuse.body);
       } finally {
         await sessionManager.close(tmpProfile.body.session_id).catch(() => {});
       }
 
-      const w = await call("watch_page", { session_id: csid, name: "edge", selector: "#msgs .text", logged_in_selector: "#me" });
-      check(!w.isError && w.body.watcher?.pid && !w.body.watcher.error, "watch_page starts a watcher on the same profile", w.body);
+      const w = await call("watches", { action: "watch", session_id: csid, name: "edge", selector: "#msgs .text", logged_in_selector: "#me" });
+      check(!w.isError && w.body.watcher?.pid && !w.body.watcher.error, "watches watch starts a watcher on the same profile", w.body);
       check(!existsSync(watchPaths("edge").storage), "no cookies file: the profile has them");
 
       site.messages.push("edge hello");
@@ -306,7 +306,7 @@ try {
       check(/Started the watcher/.test(r.stderr), "the next run starts the watcher and the browser", r.stderr);
       check(r.verdict === "EVENTS" && added(r).join() === "while off", "it reports the message from while everything was off, logged in", r);
     } finally {
-      await call("unwatch_page", { name: "edge" });
+      await call("watches", { action: "unwatch", name: "edge" });
       await sessionManager.close(csid).catch(() => {});
       await forceKillProfile(profile).catch(() => {});
       if (isWsl()) {
@@ -316,7 +316,7 @@ try {
   }
 } finally {
   for (const name of ["chat", "status", "titles", "shadow", "edge"]) {
-    await tools.unwatch_page.handler({ name }).catch(() => {});
+    await tools.watches.handler({ action: "unwatch", name }).catch(() => {});
   }
   await sessionManager.closeAll("test_end");
   server.close();

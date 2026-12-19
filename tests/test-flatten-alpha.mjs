@@ -6,12 +6,12 @@
  * low-alpha pixels (black at alpha 23) mismatched every pixel of an opaque
  * black page. flattenPair makes both images opaque first.
  *
- *   1. visual_diff: black at alpha 0, 1 and 23 against opaque black matches,
+ *   1. compare (two images): black at alpha 0, 1 and 23 against opaque black matches,
  *      and the result says how many pixels were translucent.
  *   2. background "#fff" compares those pixels over white (all mismatch), and
  *      "#000" over black (all match).
  *   3. A translucent pixel with its own color still mismatches, and two opaque
- *      images are compared as before with no Transparency line.
+ *      images are compared as before with no transparency field.
  *   4. flattenPair counts each side and the pixels translucent in both, and
  *      rejects a background that isn't a hex color.
  *
@@ -27,7 +27,7 @@ import { PNG } from "pngjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, "..", "dist");
 const load = (p) => import(pathToFileURL(path.join(dist, p)).href);
-const { visualDiffTool } = await load("plugins/dev/tools/visual-diff.js");
+const { compareTool } = await load("plugins/dev/tools/compare.js");
 const { flattenPair } = await load("utils/flatten-alpha.js");
 
 let passed = 0;
@@ -54,9 +54,9 @@ const save = async (name, png) => {
   return p;
 };
 const diff = async (a, b, extra = {}) => {
-  const res = await visualDiffTool({ imageA: a, imageB: b, outputDir: outDir, ...extra });
+  const res = await compareTool({ actual: { image: a }, expected: { image: b }, mode: "precise", output_dir: outDir, ...extra });
   const text = res.content[0].text;
-  return { text, mismatched: Number(/\((\d+) of 100 pixels\)/.exec(text)?.[1]) };
+  return { text, mismatched: JSON.parse(text).mismatched_pixels };
 };
 
 try {
@@ -67,11 +67,11 @@ try {
     const fig = await save(`black-a${alpha}.png`, solid(0, 0, 0, alpha));
     const r = await diff(fig, opaqueBlack);
     assert(r.mismatched === 0, `alpha ${alpha} matches`, r.text);
-    assert(r.text.includes(`Transparency: imageA had 100 translucent pixels (alpha ${alpha}), compared over imageB's pixels`),
+    assert(r.text.includes(`actual had 100 translucent pixels (alpha ${alpha}), compared over expected's pixels`),
       `alpha ${alpha} is reported`, r.text);
     const swapped = await diff(opaqueBlack, fig);
-    assert(swapped.mismatched === 0 && swapped.text.includes("Transparency: imageB had 100 translucent pixels"),
-      `alpha ${alpha} matches as imageB too`, swapped.text);
+    assert(swapped.mismatched === 0 && swapped.text.includes("expected had 100 translucent pixels"),
+      `alpha ${alpha} matches as expected too`, swapped.text);
   }
 
   console.log("\n2. background");
@@ -90,9 +90,9 @@ try {
     assert(r.mismatched === 100, "half-transparent red over black mismatches black", r.text);
     const red = await save("red.png", solid(255, 0, 0, 255));
     const o = await diff(red, opaqueBlack);
-    assert(o.mismatched === 100 && !o.text.includes("Transparency"), "opaque red against black mismatches with no Transparency line", o.text);
+    assert(o.mismatched === 100 && !o.text.includes("transparency"), "opaque red against black mismatches with no transparency field", o.text);
     const same = await diff(opaqueBlack, opaqueBlack);
-    assert(same.mismatched === 0 && !same.text.includes("Transparency"), "two opaque images match with no Transparency line", same.text);
+    assert(same.mismatched === 0 && !same.text.includes("transparency"), "two opaque images match with no transparency field", same.text);
   }
 
   console.log("\n4. flattenPair");

@@ -7,12 +7,12 @@
 // 1. emulate_media exists, and open_session takes the same four features.
 // 2. Chromium, Firefox and WebKit: open_session's settings apply before the
 //    first page load; emulate_media changes one feature and keeps the others;
-//    open_tab and popup tabs get the settings; null goes back to Playwright's
+//    tabs opened with tabs action "open" and popup tabs get the settings; null goes back to Playwright's
 //    defaults.
 // 3. Chromium: the settings survive a cross-site navigation and reach a
 //    cross-site iframe.
-// 4. pause_session / resume_session keeps them.
-// 5. watch_page's reopen options include them and has_touch.
+// 4. close_session with save / open_session with snapshot keeps them.
+// 5. The watches tool's reopen options include them and has_touch.
 // 6. attach_cdp to a dark-mode browser (endpoint URL): attaching leaves the
 //    browser's own settings on session tabs and on tabs it doesn't own, null
 //    shows the browser's dark scheme, session tabs act focused, a second
@@ -151,6 +151,7 @@ try {
     });
     check(!open.isError, `${browser}: open_session with media options`, text(open));
     const sid = parse(open).session_id;
+    const first = parse(open).active_tab_id;
     let m = await probe(sid);
     check(
       matches(m, { reduce: true, dark: true, forced: true, more: true, css: "reduce", atLoad: true }),
@@ -167,27 +168,27 @@ try {
     m = await probe(sid);
     check(matches(m, { reduce: true, dark: false, forced: true, more: true }), `${browser}: light, the rest kept`, m);
 
-    const tab = await call("open_tab", { session_id: sid, tab_id: "t2", url: PROBE_URL });
-    check(!tab.isError, `${browser}: open_tab`, text(tab));
+    const tab = await call("tabs", { action: "open", session_id: sid, tab_id: "t2", url: PROBE_URL });
+    check(!tab.isError, `${browser}: tabs open`, text(tab));
     m = await probe(sid, "t2");
     check(
       matches(m, { reduce: true, dark: false, forced: true, more: true, atLoad: true }),
-      `${browser}: open_tab's tab has the settings from its first load`, m,
+      `${browser}: the opened tab has the settings from its first load`, m,
     );
     await call("navigate", { session_id: sid, tab_id: "t2", url: `http://127.0.0.1:${PORT}/probe` });
     m = await probe(sid, "t2");
     check(matches(m, { reduce: true, dark: false, forced: true, more: true, atLoad: true }), `${browser}: kept across a navigation`, m);
 
-    const before = parse(await call("list_tabs", { session_id: sid })).tabs.map((t) => t.tab_id);
+    const before = parse(await call("tabs", { action: "list", session_id: sid })).tabs.map((t) => t.tab_id);
     await call("click", { session_id: sid, tab_id: "t2", selector: ".pop" });
     let popupId;
     for (let i = 0; i < 50 && !popupId; i++) {
       await sleep(100);
-      popupId = parse(await call("list_tabs", { session_id: sid })).tabs.map((t) => t.tab_id).find((t) => !before.includes(t));
+      popupId = parse(await call("tabs", { action: "list", session_id: sid })).tabs.map((t) => t.tab_id).find((t) => !before.includes(t));
     }
     check(!!popupId, `${browser}: the popup is tracked`);
     if (popupId) {
-      await call("wait_for_load_state", { session_id: sid, tab_id: popupId, state: "load" });
+      await call("wait", { tab_id: popupId, load_state: "load" });
       await sleep(300);
       m = await probe(sid, popupId);
       check(matches(m, { reduce: true, dark: false, forced: true, more: true, css: "reduce" }), `${browser}: popup tab has the settings`, m);
@@ -197,7 +198,7 @@ try {
       session_id: sid, reduced_motion: null, color_scheme: null, forced_colors: null, contrast: null,
     });
     check(!off.isError, `${browser}: emulate_media with nulls`, text(off));
-    for (const t of ["main", "t2"]) {
+    for (const t of [first, "t2"]) {
       m = await probe(sid, t);
       check(matches(m, ALL_OFF), `${browser}: null goes back to the defaults on tab ${t}`, m);
     }
@@ -224,8 +225,9 @@ try {
   // -------------------------------------------------------------------------
   console.log("3b. a tab with a dialog waiting (chromium)");
   {
-    const sid = parse(await call("open_session", { url: PROBE_URL, reduced_motion: "reduce" })).session_id;
-    await call("open_tab", { session_id: sid, tab_id: "t2", url: PROBE_URL });
+    const opened = parse(await call("open_session", { url: PROBE_URL, reduced_motion: "reduce" }));
+    const sid = opened.session_id;
+    await call("tabs", { action: "open", session_id: sid, tab_id: "t2", url: PROBE_URL });
     await call("evaluate_script", { session_id: sid, tab_id: "t2", script: "setTimeout(() => alert('held'), 0); return 1" });
     let prompt;
     for (let i = 0; i < 30 && !prompt; i++) {
@@ -238,8 +240,8 @@ try {
     const ms = Date.now() - t0;
     check(!r.isError && ms < 5000, `emulate_media returns without waiting for the dialog (${ms} ms)`, text(r));
     check(JSON.stringify(parse(r)?.applies_after_dialog) === '["t2"]', "t2 is listed in applies_after_dialog", text(r));
-    let m = await probe(sid, "main");
-    check(matches(m, { reduce: true, dark: true }), "the main tab has the new setting", m);
+    let m = await probe(sid, opened.active_tab_id);
+    check(matches(m, { reduce: true, dark: true }), "the first tab has the new setting", m);
     await call("respond_prompt", { session_id: sid, prompt_id: prompt.prompt_id, action: "accept" });
     await sleep(300);
     m = await probe(sid, "t2");
@@ -252,10 +254,10 @@ try {
   {
     const sid = parse(await call("open_session", { url: PROBE_URL, reduced_motion: "reduce" })).session_id;
     await call("emulate_media", { session_id: sid, color_scheme: "dark" });
-    const snapshot = parse(await call("pause_session", { session_id: sid }))?.snapshot;
+    const snapshot = parse(await call("close_session", { session_id: sid, save: true }))?.snapshot;
     check(matches(snapshot?.media, { reduced_motion: "reduce", color_scheme: "dark" }), "snapshot records the settings", snapshot?.media);
-    const resumed = await call("resume_session", { snapshot });
-    check(!resumed.isError, "resume_session", text(resumed));
+    const resumed = await call("open_session", { snapshot });
+    check(!resumed.isError, "open_session with the snapshot", text(resumed));
     const rid = parse(resumed).session_id;
     const m = await probe(rid);
     check(matches(m, { reduce: true, dark: true, atLoad: true }), "resumed session has the settings", m);
@@ -263,7 +265,7 @@ try {
   }
 
   // -------------------------------------------------------------------------
-  console.log("5. watch_page reopen options");
+  console.log("5. watches reopen options");
   {
     const { sessionManager } = await import(pathToFileURL(path.resolve(__dirname, "..", "dist", "core", "sessions.js")).href);
     const info = await sessionManager.open({ has_touch: true, reduced_motion: "reduce" });
@@ -287,6 +289,7 @@ try {
       const open = await call("open_session", { attach_cdp: `http://127.0.0.1:${dark.port}`, url: PROBE_URL, reduced_motion: "reduce" });
       check(!open.isError, "open_session attach_cdp endpoint with reduced_motion", text(open));
       const sid = parse(open).session_id;
+      const first = parse(open).active_tab_id;
       let m = await probe(sid);
       check(matches(m, { reduce: true, dark: true, atLoad: true }), "reduced motion from the first load, the browser's dark scheme kept", m);
 
@@ -302,9 +305,9 @@ try {
       m = await probe(sid);
       check(matches(m, { reduce: true, dark: true }), "color_scheme null shows the browser's own dark scheme", m);
 
-      await call("open_tab", { session_id: sid, tab_id: "t2", url: PROBE_URL });
+      await call("tabs", { action: "open", session_id: sid, tab_id: "t2", url: PROBE_URL });
       const focus = await Promise.all(
-        ["main", "t2"].map(async (t) => parse(await call("evaluate_script", { session_id: sid, tab_id: t, script: "return document.hasFocus()" }))),
+        [first, "t2"].map(async (t) => parse(await call("evaluate_script", { session_id: sid, tab_id: t, script: "return document.hasFocus()" }))),
       );
       check(focus[0] === true && focus[1] === true, "session tabs act focused", focus);
 
@@ -317,7 +320,7 @@ try {
       await chromium.connectOverCDP(`http://127.0.0.1:${dark.port}`, { noDefaults: true });
       m = await probe(sid);
       check(matches(m, { reduce: true, dark: true }), "a second session and another connection leave the settings alone", m);
-      const url = parse(await call("get_url", { session_id: sid }));
+      const url = parse(await call("page_metadata", { session_id: sid }));
       check(String(url?.url ?? url).includes(`127.0.0.1:${PORT}/probe`), "the second session didn't take over the first one's tab", url);
       await call("close_session", { session_id: parse(other).session_id });
 
@@ -354,17 +357,18 @@ try {
       const open = await cdpCall("open_session", { attach_cdp: true, url: DATA_PROBE, reduced_motion: "reduce" });
       check(!open.isError, `${installed.product}: open_session attach_cdp:true with reduced_motion`, text(open));
       const sid = parse(open).session_id;
+      const first = parse(open).active_tab_id;
       const p = async (tab_id) => parse(await cdpCall("evaluate_script", { session_id: sid, tab_id, script: PROBE }));
       let m = await p();
       check(matches(m, { reduce: true, css: "reduce", atLoad: true }), `${installed.product}: reduced motion from the first load`, m);
       await cdpCall("emulate_media", { session_id: sid, color_scheme: "dark", forced_colors: "active" });
       m = await p();
       check(matches(m, { reduce: true, dark: true, forced: true }), `${installed.product}: emulate_media adds dark + forced colors`, m);
-      await cdpCall("open_tab", { session_id: sid, tab_id: "t2", url: DATA_PROBE });
+      await cdpCall("tabs", { action: "open", session_id: sid, tab_id: "t2", url: DATA_PROBE });
       m = await p("t2");
-      check(matches(m, { reduce: true, dark: true, forced: true, atLoad: true }), `${installed.product}: open_tab's tab has the settings`, m);
+      check(matches(m, { reduce: true, dark: true, forced: true, atLoad: true }), `${installed.product}: the opened tab has the settings`, m);
       const focus = await Promise.all(
-        ["main", "t2"].map(async (t) => parse(await cdpCall("evaluate_script", { session_id: sid, tab_id: t, script: "return document.hasFocus()" }))),
+        [first, "t2"].map(async (t) => parse(await cdpCall("evaluate_script", { session_id: sid, tab_id: t, script: "return document.hasFocus()" }))),
       );
       check(focus[0] === true && focus[1] === true, `${installed.product}: both tabs of the hidden window act focused`, focus);
       await cdpCall("close_session", { session_id: sid });

@@ -64,7 +64,6 @@ console.log("1. applyResultPath");
     {
       content: [{ type: "text", text: "first" }, img, { type: "text", text: '{"a":1}' }],
       _summary: "two parts",
-      _warnings: ["w"],
     },
     ".tmp/nested/out.txt",
   );
@@ -77,9 +76,25 @@ console.log("1. applyResultPath");
   check(body === 'first\n{"a":1}', "text parts joined by newline", body);
   check(m?.[2] === String(Buffer.byteLength(body)), "byte count matches the file");
   check(m?.[3] === sha256(body), "sha256 matches the file");
-  check(m?.[4] === "two parts", "tool summary follows the line");
+  check(m?.[4] === "two parts The file has 1 note after the result.", "tool summary, then the note count, follow the line", m?.[4]);
   check(r.content.length === 2 && r.content[1] === img, "image part stays inline", r.content);
-  check(r._warnings?.[0] === "w" && !("_summary" in r), "_warnings kept, _summary dropped");
+  check(!("_summary" in r), "_summary dropped");
+}
+
+{
+  const r = await applyResultPath(
+    { content: [{ type: "text", text: "{}" }], _summary: "one part" },
+    path.join(tmp, "no-notes.txt"),
+  );
+  check(r.content[0].text.match(LINE_RE)?.[4] === "one part", "no notes: no note count", r.content[0].text);
+}
+
+{
+  const r = await applyResultPath(
+    { content: [{ type: "text", text: "{}" }, { type: "text", text: "a" }, { type: "text", text: "b" }] },
+    path.join(tmp, "two-notes.txt"),
+  );
+  check(r.content[0].text.match(LINE_RE)?.[4] === "The file has 2 notes after the result.", "no summary: the note count alone", r.content[0].text);
 }
 
 {
@@ -154,10 +169,7 @@ try {
     "result_path" in (byName["design-compare_design_audit"]?.inputSchema.properties ?? {}),
     "design_audit exposes result_path",
   );
-  check(
-    !("result_path" in (byName["design-compare_design_compare"]?.inputSchema.properties ?? {})),
-    "design_compare doesn't",
-  );
+  check(!byName["design-compare_design_compare"], "design_compare is merged into design_audit");
 
   const inline = await client.callTool({ name: "fake_big", arguments: { n: 1 } });
   check(inline.content.length === 1 && inline.content[0].text === BIG, "without result_path: inline as before");
@@ -183,13 +195,12 @@ try {
   console.log("3. design_audit through the server (Chromium)");
 
   const fixture = pathToFileURL(path.join(__dirname, "fixtures", "design-compare-test.html")).href;
+  const viewport = { width: 800, height: 600 };
   const auditArgs = {
-    url: fixture,
-    referenceUrl: fixture,
-    rootSelector: ".heading",
-    viewport: { width: 800, height: 600 },
+    actual: { url: fixture, selector: ".heading", viewport },
+    expected: { url: fixture, selector: ".heading", viewport },
     elements: [{ name: "heading", selector: ".heading", expected: { "font-size": "72px", color: "#ffffff" } }],
-    outputDir: tmp,
+    output_dir: tmp,
   };
   const auditOut = path.join(tmp, "audit.json");
   const audit = await client.callTool({
@@ -199,13 +210,14 @@ try {
   const am = audit.content[0]?.text?.match(LINE_RE);
   check(!audit.isError && audit.content.length === 1 && !!am, "design_audit returns one line", audit.content);
   const auditBody = fs.readFileSync(auditOut, "utf-8");
-  const parsed = JSON.parse(auditBody);
+  // The JSON result comes first; notes after it, if any, follow on their own lines.
+  const parsed = JSON.parse(auditBody.slice(0, auditBody.indexOf("\n}") + 2));
   check(am?.[3] === sha256(auditBody), "design_audit sha256 matches its file");
   check(
     am?.[4]?.startsWith(
-      `elements found ${parsed.summary.elementsFound}/${parsed.summary.totalElements}; ` +
-        `properties matching ${parsed.summary.propertyMatches}/${parsed.summary.totalProperties}; ` +
-        `visual score ${parsed.summary.visualDiffScore}`,
+      `elements found ${parsed.summary.elements_found}/${parsed.summary.total_elements}; ` +
+        `properties matching ${parsed.summary.property_matches}/${parsed.summary.total_properties}; ` +
+        `visual score ${parsed.visual.score}`,
     ),
     "design_audit summary reflects the file's summary block",
     am?.[4],

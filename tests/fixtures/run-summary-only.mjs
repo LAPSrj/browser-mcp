@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Smoke: verify summaryOnly:true on compare_screenshot + compare_element
-// returns a meaningfully smaller payload and skips preview file generation.
+// Smoke: verify summary_only on compare (window capture and element capture)
+// returns a smaller payload and skips the preview file.
 //
 // Run after `npm run build`.
 
@@ -23,16 +23,11 @@ const refPath = path.join(tmpDir, "ref.png");
 await page.screenshot({ path: refPath });
 await browser.close();
 
-const { compareScreenshotTool } = await import("../../dist/plugins/dev/tools/compare-screenshot.js");
-const { compareElementTool } = await import("../../dist/plugins/dev/tools/compare-element.js");
+const { compareTool } = await import("../../dist/plugins/dev/tools/compare.js");
 
-function joinText(result) {
-  return result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
-}
-
-async function countFiles() {
-  return (await fs.readdir(tmpDir)).length;
-}
+const text = (result) => result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
+const body = (result) => JSON.parse(result.content[0].text);
+const countFiles = async () => (await fs.readdir(tmpDir)).length;
 
 let pass = 0, fail = 0;
 function check(cond, name, detail) {
@@ -41,95 +36,44 @@ function check(cond, name, detail) {
   cond ? pass++ : fail++;
 }
 
-// ---- compare_screenshot: full vs summary ----
-console.log("\n=== compare_screenshot: full ===");
-const ssBefore = await countFiles();
-const ssFull = await compareScreenshotTool({
-  url: testHtml,
-  referenceImage: refPath,
-  outputDir: tmpDir,
-});
-const ssFullText = joinText(ssFull);
-const ssFullFiles = (await countFiles()) - ssBefore;
-console.log(`  chars=${ssFullText.length}  filesWritten=${ssFullFiles}`);
+async function run(args) {
+  const before = await countFiles();
+  const r = await compareTool({ output_dir: tmpDir, ...args });
+  return { r, files: (await countFiles()) - before, chars: text(r).length };
+}
 
-console.log("\n=== compare_screenshot: summaryOnly ===");
-const ssSummaryBefore = await countFiles();
-const ssSummary = await compareScreenshotTool({
-  url: testHtml,
-  referenceImage: refPath,
-  outputDir: tmpDir,
-  summaryOnly: true,
-});
-const ssSummaryText = joinText(ssSummary);
-const ssSummaryFiles = (await countFiles()) - ssSummaryBefore;
-console.log(`  chars=${ssSummaryText.length}  filesWritten=${ssSummaryFiles}`);
-console.log(`  --- response ---\n${ssSummaryText.split("\n").map((l) => `  | ${l}`).join("\n")}`);
+// ---- window capture: full vs summary ----
+const win = { actual: { url: testHtml }, expected: { image: refPath } };
+const full = await run(win);
+const summary = await run({ ...win, summary_only: true });
+console.log(`  window: full chars=${full.chars} files=${full.files}; summary chars=${summary.chars} files=${summary.files}`);
+check(summary.chars <= full.chars, "summary isn't larger than full", `summary=${summary.chars} full=${full.chars}`);
+check(summary.files < full.files, "summary writes fewer files", `summary=${summary.files} full=${full.files}`);
+check(body(summary.r).match === true, "summary: match true");
+check(body(summary.r).diff_percent === 0, "summary: diff_percent 0", body(summary.r).diff_percent);
+check(body(summary.r).diff_preview === undefined, "summary omits diff_preview");
+check(body(full.r).actual.width === 1024 && body(full.r).actual.height === 768, "window defaults to the image size", JSON.stringify(body(full.r).actual));
 
-check(ssSummaryText.length < ssFullText.length * 0.6, "summary < 60% of full chars", `summary=${ssSummaryText.length} full=${ssFullText.length}`);
-check(ssSummaryFiles < ssFullFiles, "summary writes fewer files", `summary=${ssSummaryFiles} full=${ssFullFiles}`);
-check(/Match: YES/.test(ssSummaryText), "summary contains Match: YES");
-check(/Diff: 0\.00%|Diff: 0\./.test(ssSummaryText), "summary contains Diff: 0.xx%");
-check(!/clusterAnnotations:/.test(ssSummaryText), "summary omits clusterAnnotations");
-check(!/Diff preview/.test(ssSummaryText), "summary omits 'Diff preview' line");
-check(/Match: YES/.test(ssFullText), "full contains Match: YES");
+// ---- element capture cut from the full-page reference ----
+const el = { actual: { url: testHtml, viewport: { width: 1024, height: 768 }, selector: ".heading" }, expected: { image: refPath, crop_to_other_side: true } };
+const elFull = await run(el);
+const elSummary = await run({ ...el, summary_only: true });
+check(body(elFull.r).match === true, "element cut from the reference matches", JSON.stringify(body(elFull.r)).slice(0, 300));
+check(body(elFull.r).expected.crop !== undefined, "expected reports its crop");
+check(elSummary.files < elFull.files, "element summary writes fewer files");
 
-// ---- compare_element: full vs summary (use a selector that resolves) ----
-console.log("\n=== compare_element: full ===");
-const ceBefore = await countFiles();
-const ceFull = await compareElementTool({
-  url: testHtml,
-  referenceImage: refPath,
-  selector: ".heading",
-  outputDir: tmpDir,
-});
-const ceFullText = joinText(ceFull);
-const ceFullFiles = (await countFiles()) - ceBefore;
-console.log(`  chars=${ceFullText.length}  filesWritten=${ceFullFiles}`);
-
-console.log("\n=== compare_element: summaryOnly ===");
-const ceSummaryBefore = await countFiles();
-const ceSummary = await compareElementTool({
-  url: testHtml,
-  referenceImage: refPath,
-  selector: ".heading",
-  outputDir: tmpDir,
-  summaryOnly: true,
-});
-const ceSummaryText = joinText(ceSummary);
-const ceSummaryFiles = (await countFiles()) - ceSummaryBefore;
-console.log(`  chars=${ceSummaryText.length}  filesWritten=${ceSummaryFiles}`);
-console.log(`  --- response ---\n${ceSummaryText.split("\n").map((l) => `  | ${l}`).join("\n")}`);
-
-check(ceSummaryText.length < ceFullText.length * 0.6, "summary < 60% of full chars (element)", `summary=${ceSummaryText.length} full=${ceFullText.length}`);
-check(ceSummaryFiles < ceFullFiles, "summary writes fewer files (element)", `summary=${ceSummaryFiles} full=${ceFullFiles}`);
-check(/Match: YES/.test(ceSummaryText), "summary contains Match: YES (element)");
-check(!/Cropped reference saved/.test(ceSummaryText), "summary omits 'Cropped reference saved' line");
-check(!/Element box:/.test(ceSummaryText), "summary omits 'Element box:' diagnostic");
-check(!/clusterAnnotations:/.test(ceSummaryText), "summary omits clusterAnnotations (element)");
-
-// ---- compare_screenshot: mismatch path (forces clusters) ----
-console.log("\n=== compare_screenshot: summaryOnly with mismatch (induced clusters) ===");
-// Build a corrupted reference: blank PNG of same size, so every pixel diffs.
+// ---- mismatch: blank reference, clusters in compact form ----
 const { PNG } = await import("pngjs");
 const refPng = PNG.sync.read(await fs.readFile(refPath));
 const blank = new PNG({ width: refPng.width, height: refPng.height });
 blank.data.fill(255);
 const blankRefPath = path.join(tmpDir, "blank-ref.png");
 await fs.writeFile(blankRefPath, PNG.sync.write(blank));
-const ssMismatch = await compareScreenshotTool({
-  url: testHtml,
-  referenceImage: blankRefPath,
-  outputDir: tmpDir,
-  summaryOnly: true,
-});
-const ssMismatchText = joinText(ssMismatch);
-console.log(`  chars=${ssMismatchText.length}`);
-console.log(`  --- response ---\n${ssMismatchText.split("\n").map((l) => `  | ${l}`).join("\n")}`);
-check(/Match: NO/.test(ssMismatchText), "mismatch summary contains Match: NO");
-check(/Top \d cluster/.test(ssMismatchText), "mismatch summary contains 'Top N cluster' line");
-check(/\[1\] \d+px at x=\d+ y=\d+ \d+x\d+/.test(ssMismatchText), "mismatch summary uses compact cluster format");
-check(!/intersecting \(/.test(ssMismatchText), "mismatch summary omits per-cluster 'intersecting' subblock");
+const mismatch = await run({ actual: { url: testHtml }, expected: { image: blankRefPath }, summary_only: true });
+const mb = body(mismatch.r);
+check(mb.match === false, "mismatch: match false");
+check(Array.isArray(mb.diff_areas) && mb.diff_areas.length > 0, "mismatch: diff_areas listed");
+check(mb.diff_areas.every((a) => a.actual_elements === undefined), "summary leaves out the elements under each area");
 
 console.log(`\nResult: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

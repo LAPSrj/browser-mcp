@@ -13,13 +13,13 @@
  *   - Clicking a page button under the iframe fails fast with an iframe hint.
  *   - hit_test follows the point into the iframe.
  *   - accessibility_snapshot adds the iframes' trees.
- *   - wait_for_selector finds content in an iframe that loads late.
+ *   - wait with selector finds content in an iframe that loads late.
  *
  * Needs `npm run build` first.
  */
 import http from "node:http";
 import { sessionManager } from "../dist/core/sessions.js";
-import { interactionPrimitives, waitPrimitives, readPrimitives } from "../dist/core/primitives.js";
+import { allPrimitives } from "../dist/core/primitives.js";
 import { listInteractiveElementsTool } from "../dist/plugins/dev/tools/list-interactive-elements.js";
 import { hitTestTool } from "../dist/plugins/dev/tools/hit-test.js";
 import { accessibilitySnapshotTool } from "../dist/plugins/dev/tools/accessibility.js";
@@ -31,6 +31,13 @@ function check(cond, m) {
   else { console.error("[t] FAIL —", m); failed++; }
 }
 const text = (r) => r.content.map((c) => c.text).join("\n");
+const tools = allPrimitives();
+const waitFor = (args) => tools.wait.handler(args);
+const click = (args) => tools.click.handler(args);
+/** One attribute of the first match, through dom_query. */
+const attribute = async (sid, selector, name) =>
+  JSON.parse(text(await tools.dom_query.handler({ session_id: sid, queries: [{ selector, fields: ["attributes"], attributes: [name], require_visible: false }] })))
+    .results[0]?.element?.attributes?.[name];
 
 const CHILD_PAGES = {
   "/consent": `<h2>Cookies</h2>
@@ -83,8 +90,8 @@ const P = `http://localhost:${parent.address().port}`;
 const session = await sessionManager.open({ url: `${P}/` });
 const sid = session.session_id;
 try {
-  await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: "text=Accept all", timeout: 10000 });
-  await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: "#cb", timeout: 10000 });
+  await waitFor({ session_id: sid, selector: "text=Accept all", timeout: 10000 });
+  await waitFor({ session_id: sid, selector: "#cb", timeout: 10000 });
 
   // ---- list_interactive_elements ----
   const list = JSON.parse(text(await listInteractiveElementsTool({ session_id: sid })));
@@ -99,7 +106,7 @@ try {
   check(list.elements.some((e) => e.name === "Page link" && !e.frame), "page elements are still listed");
 
   // ---- click through a page element under the iframe ----
-  const covered = await interactionPrimitives.click.handler({ session_id: sid, selector: "#behind" }).catch((e) => ({ thrown: e.message }));
+  const covered = await click({ session_id: sid, selector: "#behind" }).catch((e) => ({ thrown: e.message }));
   const coveredMsg = covered.thrown ?? text(covered);
   check(/iframe/.test(coveredMsg) && /list_interactive_elements/.test(coveredMsg), `covered-by-iframe error points at list_interactive_elements`);
 
@@ -107,34 +114,31 @@ try {
   const hit = JSON.parse(text(await hitTestTool({ session_id: sid, selector: "#behind" })));
   check(hit.frames?.[0]?.frame === `iframe[title="Consent"]`, `hit_test enters the consent iframe (${hit.frames?.[0]?.frame})`);
   const hitTarget = JSON.parse(text(await hitTestTool({ session_id: sid, selector: accept.selector_hint })));
-  check(hitTarget.verdict?.reachesTarget === true, `hit_test on a frame selector: reachesTarget (${JSON.stringify(hitTarget.verdict)})`);
+  check(hitTarget.verdict?.reaches_target === true, `hit_test on a frame selector: reaches_target (${JSON.stringify(hitTarget.verdict)})`);
   const hitShadow = JSON.parse(text(await hitTestTool({ session_id: sid, x: cb.rect.x + 5, y: cb.rect.y + 5 })));
   check(hitShadow.frames?.[0]?.frame?.startsWith("frame-url="), `hit_test enters the closed-shadow iframe (${hitShadow.frames?.[0]?.frame})`);
 
   // ---- plain selector falls back into the one iframe that has it ----
-  const clicked = JSON.parse(text(await interactionPrimitives.click.handler({ session_id: sid, selector: "text=Accept all" })));
+  const clicked = JSON.parse((await click({ session_id: sid, selector: "text=Accept all" })).content[0].text);
   check(clicked.resolved_selector === `iframe[title="Consent"] >>> text=Accept all`, `click result names the frame selector (${clicked.resolved_selector})`);
-  const accepted = JSON.parse(text(await readPrimitives.get_attribute.handler({
-    session_id: sid, selector: `iframe[title="Consent"] >>> body`, attribute: "data-accepted",
-  })));
-  check(accepted.value === "1", "Accept all ran inside the iframe");
+  const accepted = await attribute(sid, `iframe[title="Consent"] >>> body`, "data-accepted");
+  check(accepted === "1", "Accept all ran inside the iframe");
 
   // ---- closed shadow root iframe via the listed hint ----
-  const checkedRes = await interactionPrimitives.check.handler({ session_id: sid, selector: cb.selector_hint });
+  const checkedRes = await tools.check.handler({ session_id: sid, selector: cb.selector_hint });
   check(!checkedRes.isError, `check via frame-url hint: ${text(checkedRes)}`);
-  const checked = JSON.parse(text(await readPrimitives.get_attribute.handler({
-    session_id: sid, selector: cb.selector_hint, attribute: "data-checked",
-  })));
-  check(checked.value === "true", "checkbox inside the closed shadow root is checked");
+  const checked = await attribute(sid, cb.selector_hint, "data-checked");
+  check(checked === "true", "checkbox inside the closed shadow root is checked");
 
   // ---- accessibility_snapshot ----
-  const a11y = text(await accessibilitySnapshotTool({ session_id: sid }));
-  check(/Iframes \(2\)/.test(a11y) && a11y.includes("Verify you are human"), "accessibility_snapshot includes both iframe trees");
+  const a11yRes = await accessibilitySnapshotTool({ session_id: sid });
+  const a11y = JSON.parse(a11yRes.content[0].text);
+  check(a11y.iframes?.length === 2 && text(a11yRes).includes("Verify you are human"), "accessibility_snapshot includes both iframe trees");
 
   // ---- embeds don't crowd out the page ----
   await sessionManager.getPage(sid).goto(`${P}/article`);
-  await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: `iframe[title="Ad 2"] >>> text=Player 29`, timeout: 10000 });
-  await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: `iframe[title="Consent"] >>> text=Accept all`, timeout: 10000 });
+  await waitFor({ session_id: sid, selector: `iframe[title="Ad 2"] >>> text=Player 29`, timeout: 10000 });
+  await waitFor({ session_id: sid, selector: `iframe[title="Consent"] >>> text=Accept all`, timeout: 10000 });
   const art = JSON.parse(text(await listInteractiveElementsTool({ session_id: sid, cap: 20 })));
   const order = art.elements.map((e) => e.frame ?? "page");
   log("article order:", order.join(", "));
@@ -152,23 +156,23 @@ try {
 
   // ---- ambiguous plain selector ----
   await sessionManager.getPage(sid).goto(`${P}/dup`);
-  await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: `frame-url=dup?b >>> #dup`, timeout: 10000 }).catch(() => {});
-  const dup = await interactionPrimitives.click.handler({ session_id: sid, selector: "#dup" }).catch((e) => ({ thrown: e.message }));
+  await waitFor({ session_id: sid, selector: `frame-url=dup?b >>> #dup`, timeout: 10000 }).catch(() => {});
+  const dup = await click({ session_id: sid, selector: "#dup" }).catch((e) => ({ thrown: e.message }));
   const dupMsg = dup.thrown ?? text(dup);
   const options = [...dupMsg.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
   check(/inside 2 iframes/.test(dupMsg) && options.length === 2 && options[0].includes("dup?a") && options[1].includes("dup?b"),
     `two matching frames → error with both selectors: ${options.join(" | ")}`);
-  const pick = await interactionPrimitives.click.handler({ session_id: sid, selector: options[1] ?? "#none" });
+  const pick = await click({ session_id: sid, selector: options[1] ?? "#none" });
   check(!pick.isError, `a suggested selector clicks: ${text(pick).slice(0, 120)}`);
 
   // ---- missing frame-url ----
-  const missing = await interactionPrimitives.click.handler({ session_id: sid, selector: "frame-url=nope.example >>> #x" }).catch((e) => ({ thrown: e.message }));
+  const missing = await click({ session_id: sid, selector: "frame-url=nope.example >>> #x" }).catch((e) => ({ thrown: e.message }));
   check(/No iframe on the page has a URL containing "nope.example"/.test(missing.thrown ?? text(missing)), "unknown frame-url lists the iframe URLs");
 
-  // ---- wait_for_selector on an iframe that loads late ----
+  // ---- wait with selector on an iframe that loads late ----
   await sessionManager.getPage(sid).goto(`${P}/late`);
-  const waited = await waitPrimitives.wait_for_selector.handler({ session_id: sid, selector: "text=Accept all", timeout: 8000 });
-  check(!waited.isError && /found inside an iframe/.test(text(waited)), `wait_for_selector finds a late iframe: ${text(waited)}`);
+  const waited = await waitFor({ session_id: sid, selector: "text=Accept all", timeout: 8000 });
+  check(!waited.isError && / >>> text=Accept all$/.test(JSON.parse(text(waited)).resolved_selector ?? ""), `wait finds a late iframe: ${text(waited)}`);
 } finally {
   await sessionManager.close(sid).catch(() => {});
   parent.close();

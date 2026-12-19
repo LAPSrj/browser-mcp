@@ -138,7 +138,7 @@ export async function pointerActionFailingFastWhenCovered(
       throw new Error(
         `${kind} on ${selector} didn't happen: ${cover} covers it and intercepts pointer events ` +
           `(still covered after ${COVERED_GIVE_UP_MS / 1000} s). Close or wait out the covering element ` +
-          `(e.g. wait_for_selector with state "hidden"), or run hit_test to see what is on top. ` +
+          `(e.g. wait with its selector and state "hidden"), or run hit_test to see what is on top. ` +
           `If it covers only part of the element, position aims at a point it doesn't cover. ` +
           `force:true skips the check, but a real user couldn't ${kind} it.` +
           (/<iframe\b/i.test(cover)

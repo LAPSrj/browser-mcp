@@ -181,7 +181,7 @@ const CONDITIONS = {
     const info = await sessionManager.open({ attach_cdp: true });
     const s = sessionManager.sessions.get(info.session_id);
     try {
-      const page = s.pages.get("main");
+      const page = s.pages.get(info.active_tab_id);
       const id = await targetIdOf(s.context, page);
       page.goto(URL_).catch(() => {});
       const v = await verdict(s.attachCdp.endpoint, id);

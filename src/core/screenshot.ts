@@ -1,223 +1,156 @@
 import path from "node:path";
-import type { AnyAction } from "../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions, type ActionStopResult, type AssertionResult } from "../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../utils/browser.js";
-import { navigateTo } from "../utils/navigate.js";
-import { formatDiagnostic } from "../utils/page-diagnostics.js";
+import type { ConsoleMessage } from "playwright";
+import { acquireTarget, type TargetParams, type Viewport } from "../utils/target.js";
+import { captureArea, type CaptureArea } from "../utils/capture.js";
 import { saveFile, generateFilename } from "../utils/file.js";
 import { createPreviewBuffer } from "../utils/resize.js";
-import { settlePageForCapture, formatSettleWarning } from "../utils/settle-element.js";
+import { withNotes, type ToolResult, type ToolContentPart } from "../utils/result.js";
+import type { BrowserName } from "../utils/browser.js";
 
-export interface ScreenshotParams extends BrowserStackTarget {
-  url: string;
-  browsers?: string[];
-  viewports?: { width: number; height: number; label?: string }[];
-  fullPage?: boolean;
-  outputDir?: string;
-  actions?: AnyAction[];
-  captureConsole?: boolean;
-  consoleToFile?: boolean;
-  waitForNetworkIdle?: boolean;
-  useBrowserStack?: boolean;
-  delay?: number;
-  startY?: number;
-  endY?: number;
-  startX?: number;
-  endX?: number;
+export interface ScreenshotParams extends TargetParams, CaptureArea {
+  browsers?: BrowserName[];
+  viewports?: Array<Viewport & { label?: string }>;
+  output_dir?: string;
+  output_path?: string;
+  inline_image?: boolean;
+  capture_console?: boolean;
+  console_to_file?: boolean;
 }
 
-interface ScreenshotResult {
-  browser: string;
-  viewport: string;
-  filePath: string;
-  previewPath: string;
+interface Combo {
+  browser?: BrowserName;
+  viewport?: Viewport;
+  label?: string;
 }
 
-interface ConsoleEntry {
-  type: string;
-  text: string;
+interface Shot {
+  entry: Record<string, unknown>;
+  png?: Buffer;
+  console: Array<{ type: string; text: string }>;
+  notes: string[];
+  error?: string;
 }
 
-export async function screenshotTool(params: ScreenshotParams) {
-  const {
-    url,
-    browsers = ["chromium"],
-    viewports = [{ width: 1280, height: 720 }],
-    fullPage = false,
-    outputDir = ".browser",
-    actions = [],
-    captureConsole = false,
-    consoleToFile = false,
-    waitForNetworkIdle = true,
-    useBrowserStack = false,
-    delay = 0,
-    startY,
-    endY,
-    startX,
-    endX,
-  } = params;
+/**
+ * Capture a page (window, full page, clip or one element) in a one-shot
+ * browser or a session tab. browsers[] and viewports[] run every combination,
+ * each in its own one-shot browser.
+ */
+export async function screenshotTool(p: ScreenshotParams): Promise<ToolResult> {
+  const inSession = p.session_id !== undefined || p.tab_id !== undefined;
+  const multi = p.browsers !== undefined || p.viewports !== undefined;
+  if (multi && inSession) {
+    return err("browsers and viewports open a one-shot browser per combination, so they don't apply with session_id or tab_id. Use viewport to resize the tab.");
+  }
+  if (p.browsers !== undefined && p.browser !== undefined) return err("Pass browser or browsers, not both.");
+  if (p.viewports !== undefined && p.viewport !== undefined) return err("Pass viewport or viewports, not both.");
+  if (p.browsers?.length === 0 || p.viewports?.length === 0) return err("browsers and viewports can't be empty.");
 
-  const tasks: Promise<{ result: ScreenshotResult; consoleLogs: ConsoleEntry[]; actionStop?: ActionStopResult; assertions: AssertionResult[]; pageError?: string; settleWarning?: string }>[] = [];
-
-  for (const browserName of browsers) {
-    for (const vp of viewports) {
-      const vpLabel = vp.label || `${vp.width}x${vp.height}`;
-      tasks.push(
-        (async () => {
-          const consoleLogs: ConsoleEntry[] = [];
-          const session = await launchSession({
-            browser: browserName as BrowserName,
-            viewport: { width: vp.width, height: vp.height },
-            useBrowserStack,
-            ...pickBrowserStack(params),
-          });
-
-          try {
-            if (captureConsole) {
-              session.page.on("console", (msg) => {
-                consoleLogs.push({ type: msg.type(), text: msg.text() });
-              });
-            }
-
-            const nav = await navigateTo(session.page, url, waitForNetworkIdle);
-
-            if (nav.diagnostic && nav.diagnostic.type === "browser-error") {
-              return {
-                result: {
-                  browser: browserName,
-                  viewport: vpLabel,
-                  filePath: "",
-                  previewPath: "",
-                },
-                consoleLogs,
-                assertions: [],
-                pageError: formatDiagnostic(nav.diagnostic),
-              };
-            }
-
-            let actionStop: ActionStopResult | undefined;
-            let assertions: AssertionResult[] = [];
-            if (actions.length > 0) {
-              const result = await runActions(session.page, actions);
-              actionStop = result.stoppedAt;
-              assertions = result.assertions;
-            }
-
-            if (delay > 0) {
-              await session.page.waitForTimeout(delay);
-            }
-
-            const screenshotOptions: Record<string, unknown> = {
-              fullPage,
-              type: "png",
-            };
-
-            const clipped = startY !== undefined || endY !== undefined || startX !== undefined || endX !== undefined;
-            // Full-page and clipped captures show content below the viewport,
-            // which scroll-reveal pages keep hidden until it's scrolled to.
-            const settle = await settlePageForCapture(session.page, { scrollThrough: fullPage || clipped });
-            const settleWarning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
-
-            if (clipped) {
-              const clipX = startX ?? 0;
-              const clipY = startY ?? 0;
-              const bottom = endY ?? await session.page.evaluate(() =>
-                Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0));
-              screenshotOptions.clip = { x: clipX, y: clipY, width: (endX ?? vp.width) - clipX, height: bottom - clipY };
-              // A full-page clip is measured from the page's top-left, whatever the scroll position.
-              screenshotOptions.fullPage = true;
-            }
-
-            const screenshotBuffer = await session.page.screenshot(screenshotOptions);
-
-            const filename = generateFilename({
-              prefix: "screenshot",
-              browser: browserName,
-              viewport: vpLabel,
-              extension: "png",
-            });
-            const filePath = await saveFile(path.join(outputDir, filename), screenshotBuffer);
-
-            const previewFilename = generateFilename({
-              prefix: "screenshot-preview",
-              browser: browserName,
-              viewport: vpLabel,
-              extension: "png",
-            });
-            const previewPath = await saveFile(path.join(outputDir, previewFilename), createPreviewBuffer(screenshotBuffer));
-
-            return {
-              result: {
-                browser: browserName,
-                viewport: vpLabel,
-                filePath,
-                previewPath,
-              },
-              consoleLogs,
-              actionStop,
-              assertions,
-              settleWarning: settleWarning ? `${browserName} ${vpLabel}: ${settleWarning}` : undefined,
-            };
-          } finally {
-            await closeSession(session);
-          }
-        })()
-      );
+  const combos: Combo[] = [];
+  for (const browser of p.browsers ?? [p.browser]) {
+    for (const vp of p.viewports ?? [p.viewport]) {
+      combos.push({
+        browser,
+        viewport: vp ? { width: vp.width, height: vp.height } : undefined,
+        label: (vp as { label?: string } | undefined)?.label,
+      });
     }
   }
+  if (combos.length > 1 && p.keep_session) return err("keep_session keeps one browser, so it can't be combined with several browsers or viewports.");
+  if (combos.length > 1 && p.output_path) return err("output_path names one file, so it can't be combined with several browsers or viewports. Use output_dir.");
 
-  const results = await Promise.all(tasks);
+  const outputDir = p.output_dir ?? ".browser";
+  const shots = await Promise.all(combos.map((c) => takeShot(p, c, outputDir, combos.length > 1)));
 
-  const pageErrors = results.filter((r) => r.pageError).map((r) => r.pageError!);
-  if (pageErrors.length > 0 && pageErrors.length === results.length) {
-    return {
-      content: pageErrors.map((e) => ({ type: "text" as const, text: e })),
-      isError: true,
+  const failed = shots.filter((s) => s.error);
+  if (failed.length === shots.length) {
+    return { content: failed.map((s) => ({ type: "text", text: s.error! })), isError: true };
+  }
+
+  const consoleAll = shots.flatMap((s) => s.console);
+  let consoleFile: string | undefined;
+  if (p.console_to_file && consoleAll.length > 0) {
+    consoleFile = await saveFile(
+      path.join(outputDir, generateFilename({ prefix: "console", extension: "log" })),
+      consoleAll.map((l) => `[${l.type}] ${l.text}`).join("\n"),
+    );
+  }
+
+  const body =
+    shots.length === 1 && !shots[0].error
+      ? { ...shots[0].entry, ...(consoleFile ? { console_file: consoleFile } : {}) }
+      : { screenshots: shots.map((s) => (s.error ? { ...s.entry, error: s.error } : s.entry)), ...(consoleFile ? { console_file: consoleFile } : {}) };
+  const content: ToolContentPart[] = [{ type: "text", text: JSON.stringify(body, null, 2) }];
+  if (p.inline_image ?? shots.length === 1) {
+    for (const s of shots) if (s.png) content.push({ type: "image", data: s.png.toString("base64"), mimeType: "image/png" });
+  }
+  return withNotes({ content }, shots.flatMap((s) => s.notes));
+}
+
+const err = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+
+async function takeShot(p: ScreenshotParams, c: Combo, outputDir: string, several: boolean): Promise<Shot> {
+  const vpLabel = c.label ?? (c.viewport ? `${c.viewport.width}x${c.viewport.height}` : undefined);
+  const prefix = several ? `${c.browser ?? "chromium"} ${vpLabel ?? "default"}: ` : "";
+  const consoleLog: Array<{ type: string; text: string }> = [];
+  const entryBase: Record<string, unknown> = several ? { browser: c.browser ?? "chromium", viewport: vpLabel } : {};
+  const onConsole = (m: ConsoleMessage) => consoleLog.push({ type: m.type(), text: m.text() });
+
+  let target;
+  try {
+    target = await acquireTarget(
+      { ...p, browser: c.browser, viewport: c.viewport },
+      {
+        tool: "screenshot",
+        before_navigation: p.capture_console || p.console_to_file ? (page) => void page.on("console", onConsole) : undefined,
+      },
+    );
+  } catch (e) {
+    return { entry: entryBase, console: consoleLog, notes: [], error: prefix + (e as Error).message };
+  }
+  let ok = false;
+  try {
+    const cap = await captureArea(target.page, p);
+    const file = p.output_path
+      ? path.isAbsolute(p.output_path)
+        ? p.output_path
+        : path.join(outputDir, p.output_path)
+      : path.join(
+          outputDir,
+          generateFilename({ prefix: p.selector ? "element" : "screenshot", browser: c.browser, viewport: vpLabel, extension: "png" }),
+        );
+    const savedPath = await saveFile(file, cap.png);
+    const preview = several
+      ? await saveFile(
+          path.join(outputDir, generateFilename({ prefix: "screenshot-preview", browser: c.browser, viewport: vpLabel, extension: "png" })),
+          createPreviewBuffer(cap.png),
+        )
+      : undefined;
+    const entry: Record<string, unknown> = {
+      ...entryBase,
+      path: savedPath,
+      ...(preview ? { preview } : {}),
+      width: cap.width,
+      height: cap.height,
+      area: cap.kind,
+      page_x: cap.origin.x,
+      page_y: cap.origin.y,
+      ...(cap.match_count !== undefined ? { match_count: cap.match_count } : {}),
+      ...(cap.frame_selector ? { resolved_selector: cap.frame_selector } : {}),
+      url: target.page.url(),
+      title: await target.page.title().catch(() => ""),
+      ...(target.one_shot ? {} : { session_id: target.session_id, tab_id: target.tab_id }),
+      ...(p.capture_console ? { console: consoleLog } : {}),
     };
+    const notes = [...target.notes];
+    if (cap.settle_warning) notes.push(cap.settle_warning);
+    ok = true;
+    const finishNotes = await target.finish(true);
+    return { entry, png: cap.png, console: consoleLog, notes: [...notes, ...finishNotes].map((n) => prefix + n) };
+  } catch (e) {
+    return { entry: entryBase, console: consoleLog, notes: target.notes.map((n) => prefix + n), error: prefix + (e as Error).message };
+  } finally {
+    target.page.off("console", onConsole);
+    if (!ok) await target.finish(false);
   }
-
-  const screenshots = results.map((r) => r.result);
-  const allConsoleLogs = results.flatMap((r) => r.consoleLogs);
-  const actionStop = results.find((r) => r.actionStop)?.actionStop;
-  const allAssertions = results.flatMap((r) => r.assertions);
-
-  if (consoleToFile && allConsoleLogs.length > 0) {
-    const logContent = allConsoleLogs
-      .map((l) => `[${l.type}] ${l.text}`)
-      .join("\n");
-    const logFilename = generateFilename({ prefix: "console", extension: "log" });
-    await saveFile(path.join(outputDir, logFilename), logContent);
-  }
-
-  // Build MCP response content
-  const content: Array<{ type: string; [key: string]: unknown }> = [];
-
-  if (actionStop) {
-    content.push({ type: "text", text: formatActionStop(actionStop) });
-  }
-
-  for (const r of results) {
-    if (r.settleWarning) content.push({ type: "text", text: r.settleWarning });
-  }
-
-  const assertionsMsg = formatAssertions(allAssertions);
-  if (assertionsMsg) {
-    content.push({ type: "text", text: assertionsMsg });
-  }
-
-  for (const s of screenshots) {
-    content.push({
-      type: "text",
-      text: `Browser: ${s.browser} | Viewport: ${s.viewport} | Saved: ${s.filePath} | Preview (small): ${s.previewPath}`,
-    });
-  }
-
-  if (captureConsole && allConsoleLogs.length > 0) {
-    content.push({
-      type: "text",
-      text: `Console logs:\n${allConsoleLogs.map((l) => `[${l.type}] ${l.text}`).join("\n")}`,
-    });
-  }
-
-  return { content };
 }

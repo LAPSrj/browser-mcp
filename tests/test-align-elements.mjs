@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// End-to-end smoke for align_elements:
-//   1. Serve test-fixtures/align-elements-fixture.html on a local port.
-//   2. Snap the reference image (no ?shift query → canonical layout).
-//   3. Run align_elements against the same URL with ?shift=card-b:12,-7;card-d:-5,3
-//      and verify the recovered deltas roughly match (sign-flipped, since
-//      the live page is shifted relative to the reference).
+// End-to-end check for align_elements:
+//   1. Serve fixtures/align-elements-fixture.html on a local port.
+//   2. expected: the page with no ?shift query (the canonical layout), live.
+//   3. actual: the same page with ?shift=card-b:12,-7;card-d:-5,3.
+//   4. align_elements must find shifts for the moved cards and the aligned
+//      diff must be smaller than the baseline.
 //
-// Usage: node test-align-elements.mjs
+// Usage: node test-align-elements.mjs   (TEST_MODE=uniform moves every card)
 
 import http from "node:http";
 import fs from "node:fs/promises";
@@ -19,11 +19,8 @@ const OUT_DIR = path.join(__dirname, ".browser", "align-test");
 
 await fs.mkdir(OUT_DIR, { recursive: true });
 
-// --- tiny static server -----------------------------------------------------
 const html = await fs.readFile(FIXTURE, "utf-8");
 const server = http.createServer((req, res) => {
-  if (!req.url) return res.end();
-  // any path serves the same file; query string passes through to the page
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
   res.end(html);
 });
@@ -31,50 +28,49 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const { port } = server.address();
 const base = `http://127.0.0.1:${port}`;
 
-try {
-  // --- snap reference -----------------------------------------------------
-  const { screenshotTool } = await import("../dist/core/screenshot.js");
-  const refResult = await screenshotTool({
-    url: `${base}/`,
-    outputDir: OUT_DIR,
-    viewports: [{ width: 800, height: 600 }],
-    fullPage: false,
-  });
-  // Pluck the saved file path out of the "Saved: <path>" segment.
-  const refLines = refResult.content.flatMap((c) => (c.text || "").split("\n"));
-  const savedLine = refLines.find((l) => /Saved:\s*\S+\.png/.test(l));
-  if (!savedLine) {
-    console.error("Could not find Saved: path in screenshot output");
-    console.error(refLines.join("\n"));
-    process.exit(1);
-  }
-  const refPath = savedLine.match(/Saved:\s*(\S+\.png)/)[1];
-  console.log("Reference captured:", refPath);
+let failed = 0;
+const check = (name, cond, detail) => {
+  console.log(`${cond ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
+  if (!cond) failed++;
+};
 
-  // --- run align_elements --------------------------------------------------
+try {
   const { alignElementsTool } = await import("../dist/plugins/dev/tools/align-elements.js");
   const mode = process.env.TEST_MODE || "individual";
   const shiftQuery =
     mode === "uniform"
       ? "shift=card-a:6,4;card-b:6,4;card-c:6,4;card-d:6,4;card-e:6,4"
       : "shift=card-b:12,-7;card-d:-5,3";
+  console.log(`=== mode=${mode} | ${shiftQuery} ===`);
 
-  console.log(`\n=== mode=${mode} | shift=${shiftQuery} ===\n`);
-
+  const viewport = { width: 800, height: 600 };
   const result = await alignElementsTool({
-    url: `${base}/?${shiftQuery}`,
-    referenceImage: refPath,
+    actual: { url: `${base}/?${shiftQuery}`, viewport },
+    expected: { url: `${base}/`, viewport },
     scope: "main",
-    viewport: { width: 800, height: 600 },
-    outputDir: OUT_DIR,
-    mode: "design",
-    summaryOnly: false,
-    applyTransform: true,
+    output_dir: OUT_DIR,
+    apply_transform: true,
   });
+  const body = JSON.parse(result.content[0].text);
+  for (const item of result.content.slice(1)) console.log("note:", item.text);
+  console.log(JSON.stringify({ baseline: body.baseline?.diff_percent, aligned: body.aligned?.diff_percent, counts: body.counts }));
 
-  for (const item of result.content) {
-    if (item.type === "text") console.log(item.text);
+  check("found candidates", body.candidates > 0, `candidates=${body.candidates}`);
+  check("some elements classified as translation or rigid-with-parent", body.counts.translation + body.counts.rigid_with_parent > 0, JSON.stringify(body.counts));
+  check("aligned diff is smaller than the baseline", body.aligned && body.aligned.diff_percent < body.baseline.diff_percent,
+    `${body.baseline.diff_percent}% -> ${body.aligned?.diff_percent}%`);
+  check("both sides are live pages", body.actual.source === "page" && body.expected.source === "page");
+
+  // An image can't be the side that moves.
+  let msg = "";
+  try {
+    await alignElementsTool({ actual: { image: body.images.before }, expected: { url: `${base}/`, viewport }, output_dir: OUT_DIR });
+  } catch (e) {
+    msg = e.message;
   }
+  check("an image as actual fails, saying why", /actual has to be a live page/.test(msg), msg);
 } finally {
   server.close();
 }
+console.log(failed ? `${failed} FAILED` : "all passed");
+process.exit(failed ? 1 : 0);

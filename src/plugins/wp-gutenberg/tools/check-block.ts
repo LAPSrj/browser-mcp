@@ -1,258 +1,162 @@
 import path from "node:path";
 import type { ConsoleMessage } from "playwright";
-import type { CoreUtils, ToolResponse } from "../../types.js";
-import { siteAuthHook, assertCanWrite, type WpSites } from "../../wp/sites.js";
+import { assertCanWrite, type WpSites } from "../../wp/sites.js";
 import { resolveToolSite } from "../utils/site.js";
-import { navigateToEditor, waitForBlockType, checkEditorError, editorReturn, settleEditorForCapture } from "../utils/editor.js";
+import { navigateToEditor, waitForBlockType, checkEditorError, settleEditorForCapture } from "../utils/editor.js";
 import {
   insertBlock, getBlockInfoById, getPostContentClientId, isBlockRegistered,
   savePost, editPostStatus, getBlockFrontendHints,
 } from "../utils/wp-data.js";
 import { findBlockOnFrontend } from "../utils/frontend-locator.js";
 import { walkAccessibilityTree } from "../../../utils/a11y-walker.js";
-import { resolveGutenbergSession } from "../utils/session.js";
-import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
+import { withGutenbergTarget, type GutenbergTargetParams } from "../utils/session.js";
+import { navigateTo } from "../../../utils/navigate.js";
+import { captureArea } from "../../../utils/capture.js";
+import { resolveLocator } from "../../../utils/locator.js";
+import { saveFile, generateFilename } from "../../../utils/file.js";
+import { createPreviewBuffer } from "../../../utils/resize.js";
+import { err, json, withNotes, type ToolResult } from "../../../utils/result.js";
 
 /**
  * Comprehensive block validation tool. Inserts a block, checks registration,
  * validity, console errors, takes editor + frontend screenshots, and extracts
  * the frontend DOM for the block.
  */
-export function createCheckBlockHandler(
-  core: CoreUtils,
-  sites: WpSites,
-  defaultOutputDir: string,
-) {
-  return async (params: {
+export function createCheckBlockHandler(sites: WpSites, defaultOutputDir: string) {
+  return async (params: GutenbergTargetParams & {
     post_id: number;
     block_name: string;
     attributes?: Record<string, unknown>;
     inner_blocks?: unknown[];
     frontend_selector?: string;
-    viewport?: { width: number; height: number };
-    outputDir?: string;
-    session_id?: string;
+    output_dir?: string;
     site?: string;
     allow_write?: boolean;
-  }): Promise<ToolResponse> => {
-    const {
-      post_id,
-      block_name,
-      attributes,
-      inner_blocks,
-      frontend_selector,
-      viewport = { width: 1280, height: 720 },
-      outputDir = defaultOutputDir,
-      session_id,
-      allow_write,
-    } = params;
-
-    const site = resolveToolSite(core, sites, params);
+  }): Promise<ToolResult> => {
+    const { post_id, block_name, attributes, inner_blocks, frontend_selector, output_dir = defaultOutputDir, allow_write } = params;
+    const site = resolveToolSite(sites, params);
     assertCanWrite(site, allow_write, "publish the test post");
 
-    const resolved = await resolveGutenbergSession(core, {
-      session_id,
-      toolName: "gutenberg_check_block",
-      sessionHooks: [siteAuthHook(site)],
-      viewport,
-    });
-
-    const consoleErrors: string[] = [];
-    const editor = editorReturn(resolved.page, !!session_id);
-    // Capture errors. Removed in finally, or each call on a session would
-    // leave its listeners on the page.
-    const onConsole = (msg: ConsoleMessage) => {
-      if (msg.type() === "error") {
-        consoleErrors.push(msg.text());
-      }
-    };
-    const onPageError = (error: Error) => {
-      consoleErrors.push(error.message);
-    };
-
-    try {
-      resolved.page.on("console", onConsole);
-      resolved.page.on("pageerror", onPageError);
-
-      const content: Array<{ type: string; [key: string]: unknown }> = [];
-      const results: Record<string, unknown> = {};
-
-      // 1. Navigate to editor
-      await navigateToEditor(resolved.page, post_id, site, sites);
-
-      const editorError = await checkEditorError(resolved.page);
-      if (editorError) {
-        return {
-          content: [{ type: "text", text: `Editor error: ${editorError}` }],
-          isError: true,
-        };
-      }
-
-      // 2. Check block registration
-      let registered = await isBlockRegistered(resolved.page, block_name);
-      if (!registered) {
-        registered = await waitForBlockType(resolved.page, block_name, 5000);
-      }
-      results.is_registered = registered;
-
-      if (!registered) {
-        results.is_valid = false;
-        results.console_errors = consoleErrors;
-        content.push({
-          type: "text",
-          text: JSON.stringify(results, null, 2),
-        });
-        const earlyResponse: ToolResponse = { content };
-        if (resolved.warnings.length > 0) earlyResponse._warnings = resolved.warnings;
-        return earlyResponse;
-      }
-
-      // 3. Insert block. In template-locked FSE editing the outer store top
-      // level is the locked template canvas — inserting there is silently
-      // rejected, producing a false "invalid" verdict. Redirect to the editable
-      // post body (the core/post-content controlled inner-block list) when one
-      // is present; otherwise (classic / post-only) insert at the top level.
-      const postContentClientId = await getPostContentClientId(resolved.page);
-      const clientId = await insertBlock(
-        resolved.page,
-        block_name,
-        attributes,
-        undefined,
-        postContentClientId ?? undefined,
-        inner_blocks,
-      );
-      await resolved.page.waitForTimeout(500);
-
-      // 4. Check validity. Look up by clientId so the block is found at any
-      // nesting depth (incl. inside core/post-content), not just top level.
-      const inserted = await getBlockInfoById(resolved.page, clientId);
-      results.is_valid = inserted?.isValid ?? false;
-      results.block_attributes = inserted?.attributes;
-
-      // 5. Editor screenshot
-      const editorSettle = await settleEditorForCapture(resolved.page);
-      if (editorSettle.length > 0) results.editor_settle_warning = editorSettle.join(" ");
-      const editorBuffer = await resolved.page.screenshot({ type: "png" });
-      const editorFilename = core.generateFilename({
-        prefix: "gutenberg-check-editor",
-        browser: "chromium",
-        extension: "png",
-      });
-      const editorPath = await core.saveFile(path.join(outputDir, editorFilename), editorBuffer);
-      const editorPreviewPath = await core.saveFile(
-        path.join(outputDir, editorFilename.replace(".png", "-preview.png")),
-        core.createPreviewBuffer(editorBuffer),
-      );
-      results.editor_screenshot = editorPath;
-
-      // 6. Publish and check frontend
-      await editPostStatus(resolved.page, "publish");
-      const postInfo = await savePost(resolved.page, allow_write);
-      results.post_url = postInfo.link;
-
-      if (postInfo.link) {
-        // Before navigating away, gather hints from the editor about how
-        // this block will render on the frontend (default class, custom
-        // className, actual DOM classes from the iframe)
-        const frontendHints = await getBlockFrontendHints(
-          resolved.page,
-          block_name,
-          clientId,
-        );
-
-        await editor.leave();
-        await core.navigateTo(resolved.page, postInfo.link);
-
-        // Frontend screenshot
-        const settle = await settlePageForCapture(resolved.page, { scrollThrough: true });
-        if (!settle.settled) results.frontend_settle_warning = formatSettleWarning(settle, "The frontend page");
-        const frontendBuffer = await resolved.page.screenshot({ type: "png", fullPage: true });
-        const frontendFilename = core.generateFilename({
-          prefix: "gutenberg-check-frontend",
-          browser: "chromium",
-          extension: "png",
-        });
-        const frontendPath = await core.saveFile(path.join(outputDir, frontendFilename), frontendBuffer);
-        const frontendPreviewPath = await core.saveFile(
-          path.join(outputDir, frontendFilename.replace(".png", "-preview.png")),
-          core.createPreviewBuffer(frontendBuffer),
-        );
-        results.frontend_screenshot = frontendPath;
-
-        // Locate the rendered block(s) using hints + optional override.
-        // Returns ALL matches, so repeated blocks all get captured.
-        const lookup = await findBlockOnFrontend(
-          resolved.page,
-          frontendHints,
-          frontend_selector,
-        );
-
-        if (lookup.matches.length > 0) {
-          results.frontend_html = lookup.matches.map((m) => m.html);
-          results.frontend_matched_by = lookup.matches[0].matchedBy;
-          results.frontend_match_count = lookup.matches.length;
-        } else {
-          results.frontend_html = null;
-          results.frontend_lookup_failed = true;
-          results.frontend_tried_selectors = lookup.triedSelectors;
-          results.frontend_hints = frontendHints;
-        }
-
-        // Accessibility check: scope to the block element when possible,
-        // otherwise fall back to the full body
-        const a11yRoot = lookup.matches[0]?.matchedBy;
-        try {
-          const a11yTree = await walkAccessibilityTree(resolved.page, a11yRoot);
-          if (a11yTree) {
-            results.accessibility_snapshot = a11yTree;
-          }
-        } catch {
-          // DOM walker is resilient, but evaluate() can fail if the page navigates
-        }
-      }
-
-      // 7. Console errors, read before going back to the editor so the
-      // editor reload doesn't add its own.
-      results.console_errors = [...consoleErrors];
-      const backWarning = await editor.back();
-      if (backWarning) resolved.warnings.push(backWarning);
-
-      content.push({
-        type: "text",
-        text: JSON.stringify(results, null, 2),
-      });
-
-      content.push({
-        type: "text",
-        text: `Editor: ${editorPath} | Preview: ${editorPreviewPath}`,
-      });
-
-      if (results.frontend_screenshot) {
-        content.push({
-          type: "text",
-          text: `Frontend: ${results.frontend_screenshot}`,
-        });
-      }
-
-      const frontendPart = results.frontend_html === undefined
-        ? "no frontend URL"
-        : results.frontend_html === null
-          ? "block not found on the frontend"
-          : `${results.frontend_match_count} frontend match(es) by ${results.frontend_matched_by}`;
-      const response: ToolResponse = {
-        content,
-        _summary:
-          `${block_name}: registered ${results.is_registered}, valid ${results.is_valid}, ${frontendPart}, ` +
-          `${(results.console_errors as string[]).length} console error(s). Editor: ${editorPath}` +
-          (results.frontend_screenshot ? ` | Frontend: ${results.frontend_screenshot}` : ""),
+    return withGutenbergTarget(params, { tool: "wp-gutenberg_check_block", site, post_id }, async ({ target: { page }, editor }) => {
+      const consoleErrors: string[] = [];
+      // Removed in finally, or each call on a session would leave its listeners on the page.
+      const onConsole = (msg: ConsoleMessage) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
       };
-      if (resolved.warnings.length > 0) response._warnings = resolved.warnings;
-      return response;
-    } finally {
-      resolved.page.off("console", onConsole);
-      resolved.page.off("pageerror", onPageError);
-      await editor.back();
-      await resolved.cleanup();
-    }
+      const onPageError = (e: Error) => {
+        consoleErrors.push(e.message);
+      };
+      page.on("console", onConsole);
+      page.on("pageerror", onPageError);
+      const notes: string[] = [];
+      try {
+        const results: Record<string, unknown> = { block_name };
+
+        await navigateToEditor(page, post_id, site, sites);
+        const editorError = await checkEditorError(page);
+        if (editorError) return err(`Editor error: ${editorError}`);
+
+        const registered = (await isBlockRegistered(page, block_name)) || (await waitForBlockType(page, block_name, 5000));
+        results.is_registered = registered;
+        if (!registered) {
+          results.is_valid = false;
+          results.console_errors = [...consoleErrors];
+          return { ...json(results), _summary: `${block_name}: not registered, ${consoleErrors.length} console error(s).` };
+        }
+
+        // In template-locked FSE editing the outer store's top level is the
+        // locked template canvas, and an insert there is silently rejected,
+        // which would read as an invalid block. Insert into the editable post
+        // body (core/post-content) when there is one.
+        const postContentClientId = await getPostContentClientId(page);
+        const clientId = await insertBlock(page, block_name, attributes, undefined, postContentClientId ?? undefined, inner_blocks);
+        await page.waitForTimeout(500);
+
+        // Looked up by clientId, so a block at any depth (incl. inside core/post-content) is found.
+        const inserted = await getBlockInfoById(page, clientId);
+        results.client_id = clientId;
+        results.is_valid = inserted?.is_valid ?? false;
+        results.block_attributes = inserted?.attributes;
+
+        notes.push(...(await settleEditorForCapture(page)));
+        const editorPng = await page.screenshot({ type: "png" });
+        const editorFilename = generateFilename({ prefix: "gutenberg-check-editor", browser: "chromium", extension: "png" });
+        results.editor_screenshot = await saveFile(path.join(output_dir, editorFilename), editorPng);
+        results.editor_screenshot_preview = await saveFile(
+          path.join(output_dir, editorFilename.replace(".png", "-preview.png")),
+          createPreviewBuffer(editorPng),
+        );
+
+        await editPostStatus(page, "publish");
+        const post = await savePost(page, allow_write);
+        results.post_url = post.link;
+
+        if (post.link) {
+          // Read before leaving the editor: the default class, the instance's
+          // className and the classes the block renders with in the editor.
+          const hints = await getBlockFrontendHints(page, block_name, clientId);
+
+          await editor.leave();
+          await navigateTo(page, post.link);
+
+          const frontend = await captureArea(page, { full_page: true });
+          if (frontend.settle_warning) notes.push(`Frontend: ${frontend.settle_warning}`);
+          const frontendFilename = generateFilename({ prefix: "gutenberg-check-frontend", browser: "chromium", extension: "png" });
+          results.frontend_screenshot = await saveFile(path.join(output_dir, frontendFilename), frontend.png);
+          results.frontend_screenshot_preview = await saveFile(
+            path.join(output_dir, frontendFilename.replace(".png", "-preview.png")),
+            createPreviewBuffer(frontend.png),
+          );
+
+          // Every match, so a block inserted several times is reported each time.
+          const lookup = await findBlockOnFrontend(page, hints, frontend_selector);
+          if (lookup.matches.length > 0) {
+            results.frontend_html = lookup.matches.map((m) => m.html);
+            results.frontend_matched_by = lookup.matches[0].matchedBy;
+            results.frontend_match_count = lookup.matches.length;
+          } else {
+            results.frontend_html = null;
+            results.frontend_tried_selectors = lookup.triedSelectors;
+            results.frontend_hints = {
+              default_class_name: hints.defaultClassName,
+              custom_class_name: hints.customClassName,
+              supports_class_name: hints.supportsClassName,
+              editor_dom_classes: hints.editorDomClasses,
+            };
+          }
+
+          // The accessibility tree of the block, or of the page body when it wasn't found.
+          const matched = lookup.matches[0]?.matchedBy;
+          try {
+            const tree = await walkAccessibilityTree(matched ? resolveLocator(page, matched) : page);
+            if (tree) results.accessibility_snapshot = tree;
+          } catch {
+            // evaluate() fails if the page navigates meanwhile
+          }
+        }
+
+        // Read before going back to the editor, so the editor reload doesn't add its own.
+        results.console_errors = [...consoleErrors];
+
+        const frontendPart = results.frontend_html === undefined
+          ? "no frontend URL"
+          : results.frontend_html === null
+            ? "block not found on the frontend"
+            : `${results.frontend_match_count} frontend match(es) by ${results.frontend_matched_by}`;
+        return withNotes(
+          {
+            ...json(results),
+            _summary:
+              `${block_name}: registered ${results.is_registered}, valid ${results.is_valid}, ${frontendPart}, ` +
+              `${consoleErrors.length} console error(s). Editor: ${results.editor_screenshot}` +
+              (results.frontend_screenshot ? ` | Frontend: ${results.frontend_screenshot}` : ""),
+          },
+          notes,
+        );
+      } finally {
+        page.off("console", onConsole);
+        page.off("pageerror", onPageError);
+      }
+    });
   };
 }

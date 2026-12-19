@@ -2,9 +2,9 @@ import type { Page } from "playwright";
 import type { DiffCluster, ClusterAnnotation } from "./diff-clusters.js";
 
 export interface AnnotateClustersOptions {
-  /** Translate cluster coords (diff-image space) into page coords. */
-  offsetX?: number;
-  offsetY?: number;
+  /** Page position (CSS px from the page's top-left) of the diff image's top-left pixel. */
+  originX?: number;
+  originY?: number;
   /** Max intersecting elements per cluster (default 10). */
   cap?: number;
   /**
@@ -22,11 +22,10 @@ export interface AnnotateClustersOptions {
  * are advisory — pixel diffs span multiple DOM nodes; trust the diff
  * preview as ground truth.
  *
- * Cluster coords are passed in diff-image space; `offsetX`/`offsetY`
- * translate to page space for `getBoundingClientRect` comparisons. All
- * returned bboxes are translated BACK to diff-image space so they share
- * a coordinate system with the input cluster — callers can overlay them
- * directly without offset arithmetic.
+ * Cluster coords are passed in diff-image space; `originX`/`originY` place
+ * the image on the page. A cluster outside the window is scrolled into view
+ * for elementsFromPoint, and the scroll position is put back at the end. All
+ * returned bboxes are in diff-image space, like the input clusters.
  */
 export async function annotateClusters(
   page: Page,
@@ -35,20 +34,43 @@ export async function annotateClusters(
 ): Promise<ClusterAnnotation[]> {
   if (clusters.length === 0) return [];
 
-  const offsetX = opts.offsetX ?? 0;
-  const offsetY = opts.offsetY ?? 0;
+  const originX = opts.originX ?? 0;
+  const originY = opts.originY ?? 0;
   const cap = opts.cap ?? 10;
   const wrapperRatio = opts.wrapperRatio ?? 2;
 
   const pageBoxes = clusters.map((c) => ({
-    x: c.x + offsetX,
-    y: c.y + offsetY,
+    x: c.x + originX,
+    y: c.y + originY,
     width: c.width,
     height: c.height,
   }));
 
   return await page.evaluate(
-    ({ boxes, cap, wrapperRatio, offsetX, offsetY }) => {
+    ({ pageBoxes: boxesOnPage, cap, wrapperRatio, originX, originY }) => {
+      const startX = window.scrollX;
+      const startY = window.scrollY;
+      const instant = "instant" as ScrollBehavior;
+      // Set per cluster: the image's top-left in window px at the current scroll.
+      let offsetX = 0;
+      let offsetY = 0;
+      const toWindow = (b: { x: number; y: number; width: number; height: number }) => {
+        const cx = b.x + b.width / 2;
+        const cy = b.y + b.height / 2;
+        if (cx < window.scrollX || cx >= window.scrollX + innerWidth || cy < window.scrollY || cy >= window.scrollY + innerHeight) {
+          window.scrollTo({ left: cx - innerWidth / 2, top: cy - innerHeight / 2, behavior: instant });
+        }
+        offsetX = originX - window.scrollX;
+        offsetY = originY - window.scrollY;
+        return { x: b.x - window.scrollX, y: b.y - window.scrollY, width: b.width, height: b.height };
+      };
+      try {
+        return annotateAll();
+      } finally {
+        window.scrollTo({ left: startX, top: startY, behavior: instant });
+      }
+
+      function annotateAll() {
       function classListOf(el: Element): string[] {
         return el instanceof HTMLElement || el instanceof SVGElement
           ? Array.from(el.classList)
@@ -94,7 +116,8 @@ export async function annotateClusters(
 
       const allElements = Array.from(document.body.getElementsByTagName("*"));
 
-      return boxes.map((cb) => {
+      return boxesOnPage.map((onPage) => {
+        const cb = toWindow(onPage);
         const cx = cb.x + cb.width / 2;
         const cy = cb.y + cb.height / 2;
 
@@ -189,7 +212,8 @@ export async function annotateClusters(
 
         return annotation;
       });
+      }
     },
-    { boxes: pageBoxes, cap, wrapperRatio, offsetX, offsetY },
+    { pageBoxes, cap, wrapperRatio, originX, originY },
   );
 }

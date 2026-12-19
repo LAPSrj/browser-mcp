@@ -1,22 +1,17 @@
-import type { BrowserContext, Page } from "playwright";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
-import { sessionManager } from "../../../core/sessions.js";
+import type { BrowserContext, Locator, Page } from "playwright";
+import { withTarget, type TargetParams } from "../../../utils/target.js";
+import { json, err, withNotes } from "../../../utils/result.js";
+import { firstMatch, matchFields } from "./first-match.js";
 
-export interface ComputedStylesParams extends BrowserStackTarget {
-  url?: string;
-  session_id?: string;
-  tab_id?: string;
+export interface ComputedStylesParams extends TargetParams {
   selector: string;
   filter?: "all" | "non-default";
   properties?: string[];
-  includeSource?: boolean;
-  includeInherited?: boolean;
-  viewport?: { width: number; height: number };
-  actions?: AnyAction[];
-  useBrowserStack?: boolean;
+  include_source?: boolean;
+  include_inherited?: boolean;
+  /** Kebab-case property to expected computed value; the result says pass or fail per property. */
+  expected?: Record<string, string>;
+  tolerance_px?: number;
 }
 
 interface StyleEntry {
@@ -27,13 +22,11 @@ interface StyleEntry {
 }
 
 interface StylesResult {
-  selector: string;
   tag: string;
-  propertyCount: number;
-  totalComputed?: number;
-  warning?: string;
+  property_count: number;
+  total_computed?: number;
   styles: Record<string, string> | Record<string, StyleEntry>;
-  inheritedChain?: InheritedEntry[];
+  inherited_chain?: InheritedEntry[];
 }
 
 interface InheritedEntry {
@@ -42,103 +35,93 @@ interface InheritedEntry {
   properties: Record<string, StyleEntry>;
 }
 
+function valuesMatch(expected: string, actual: string, tolerancePx: number): "exact" | "tolerance" | false {
+  if (expected === actual) return "exact";
+  if (tolerancePx <= 0) return false;
+  const expNum = parseFloat(expected);
+  const actNum = parseFloat(actual);
+  if (isNaN(expNum) || isNaN(actNum)) return false;
+  const expUnit = expected.replace(/^[\d.\-+]+/, "");
+  const actUnit = actual.replace(/^[\d.\-+]+/, "");
+  if (expUnit !== actUnit) return false;
+  return Math.abs(expNum - actNum) <= tolerancePx ? "tolerance" : false;
+}
+
+/** Compare each expected property with its computed value. */
+function checkExpected(expected: Record<string, string>, actual: Record<string, string>, tolerancePx: number) {
+  const failures: Array<{ property: string; expected: string; actual: string }> = [];
+  const within_tolerance: Array<{ property: string; expected: string; actual: string }> = [];
+  for (const [property, exp] of Object.entries(expected)) {
+    const act = actual[property] ?? "";
+    const m = valuesMatch(exp, act, tolerancePx);
+    if (!m) failures.push({ property, expected: exp, actual: act });
+    else if (m === "tolerance") within_tolerance.push({ property, expected: exp, actual: act });
+  }
+  const total = Object.keys(expected).length;
+  return {
+    passed: failures.length === 0,
+    total,
+    matched: total - failures.length,
+    failed: failures.length,
+    ...(failures.length > 0 ? { failures } : {}),
+    ...(within_tolerance.length > 0 ? { within_tolerance } : {}),
+    ...(tolerancePx > 0 ? { tolerance_px: tolerancePx } : {}),
+  };
+}
+
 export async function computedStylesTool(params: ComputedStylesParams) {
-  const {
-    url,
-    session_id,
-    tab_id,
-    selector,
-    filter = "non-default",
-    properties,
-    includeSource = false,
-    includeInherited = false,
-    viewport = { width: 1280, height: 720 },
-    actions = [],
-    useBrowserStack = false,
-  } = params;
+  const { selector, filter = "non-default", include_source = false, include_inherited = false, expected, tolerance_px = 0 } = params;
+  if (expected && Object.keys(expected).length === 0) return err("expected must name at least one CSS property.");
+  if (include_inherited && !include_source) return err("include_inherited works only with include_source: true.");
+  // With expected and no properties or filter of its own, read only the expected properties.
+  const properties =
+    params.properties || !expected || params.filter
+      ? [...new Set([...(params.properties ?? []), ...(params.properties && expected ? Object.keys(expected) : [])])]
+      : Object.keys(expected);
+  const props = properties.length > 0 ? properties : undefined;
 
-  if (!session_id && !url) {
-    return {
-      content: [{ type: "text" as const, text: "url is required when session_id is not provided" }],
-      isError: true,
-    };
-  }
-
-  let page: Page;
-  let context: BrowserContext;
-  let cleanup: (() => Promise<void>) | null = null;
-
-  if (session_id) {
-    sessionManager.touch(session_id);
-    page = sessionManager.getPage(session_id, tab_id);
-    context = sessionManager.getContext(session_id);
-  } else {
-    const session = await launchSession({
-      browser: "chromium" as BrowserName,
-      viewport,
-      useBrowserStack,
-      ...pickBrowserStack(params),
-    });
-    page = session.page;
-    context = session.context;
-    cleanup = () => closeSession(session);
-  }
-
-  try {
-    if (url) await navigateTo(page, url);
-
-    let actionStopMsg: string | undefined;
-    let assertionsMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt, assertions } = await runActions(page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
-      assertionsMsg = formatAssertions(assertions);
-    }
+  return withTarget(params, { tool: "computed_styles" }, async ({ page, context }) => {
+    const m = await firstMatch(page, selector);
+    if (!m) return err(`${selector} matches nothing on the page.`);
+    const notes: string[] = [];
 
     let result: StylesResult;
-
-    if (includeSource && !useBrowserStack) {
-      result = await getStylesWithSource(page, context, selector, filter, properties, includeInherited);
+    const chromium = context.browser()?.browserType().name() === "chromium";
+    if (include_source && chromium && m.selector === selector) {
+      result = await getStylesWithSource(page, context, m.locator, filter, props, include_inherited);
     } else {
-      result = await getComputedStyles(page, selector, filter, properties);
-      if (includeSource && useBrowserStack) {
-        result.warning = "includeSource is not supported with BrowserStack — source info omitted";
+      result = await getComputedStyles(m.locator, filter, props);
+      if (include_source) {
+        notes.push(
+          m.selector !== selector
+            ? "include_source doesn't reach inside iframes, so the result has no source files."
+            : "include_source needs Chromium's DevTools protocol, which this browser doesn't have, so the result has no source files.",
+        );
       }
     }
 
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) {
-      content.push({ type: "text", text: actionStopMsg });
+    const out: Record<string, unknown> = { selector, ...matchFields(selector, m), ...result };
+    if (expected) {
+      const actual: Record<string, string> = {};
+      const styles = await getComputedStyles(m.locator, "all", Object.keys(expected));
+      for (const [k, v] of Object.entries(styles.styles)) actual[k] = typeof v === "string" ? v : v.value;
+      out.check = checkExpected(expected, actual, tolerance_px);
     }
-    if (assertionsMsg) {
-      content.push({ type: "text", text: assertionsMsg });
-    }
-    content.push({ type: "text", text: JSON.stringify(result, null, 2) });
-    return { content };
-  } finally {
-    if (cleanup) await cleanup();
-  }
+    const check = out.check as { passed: boolean; failed: number } | undefined;
+    return {
+      ...withNotes(json(out), notes),
+      ...(check ? { _summary: check.passed ? "Every expected property matches." : `${check.failed} expected properties don't match.` } : {}),
+    };
+  });
 }
 
 async function getComputedStyles(
-  page: import("playwright").Page,
-  selector: string,
+  el: Locator,
   filter: "all" | "non-default",
   properties?: string[],
 ): Promise<StylesResult> {
-  return page.evaluate(
-    ({ sel, filterMode, props }) => {
-      const el = document.querySelector(sel);
-      if (!el) {
-        return {
-          selector: sel,
-          tag: "",
-          propertyCount: 0,
-          styles: {},
-          warning: `No element found matching selector: ${sel}`,
-        };
-      }
-
+  return el.evaluate(
+    (el, { filterMode, props }) => {
       const computed = getComputedStyle(el);
       const tag = el.tagName.toLowerCase();
 
@@ -148,7 +131,7 @@ async function getComputedStyles(
         for (const prop of props) {
           styles[prop] = computed.getPropertyValue(prop);
         }
-        return { selector: sel, tag, propertyCount: props.length, styles };
+        return { tag, property_count: props.length, styles };
       }
 
       // Collect all computed properties
@@ -160,9 +143,8 @@ async function getComputedStyles(
 
       if (filterMode === "all") {
         return {
-          selector: sel,
           tag,
-          propertyCount: Object.keys(allStyles).length,
+          property_count: Object.keys(allStyles).length,
           styles: allStyles,
         };
       }
@@ -192,25 +174,32 @@ async function getComputedStyles(
       document.body.removeChild(container);
 
       return {
-        selector: sel,
         tag,
-        propertyCount: Object.keys(nonDefault).length,
-        totalComputed: Object.keys(allStyles).length,
+        property_count: Object.keys(nonDefault).length,
+        total_computed: Object.keys(allStyles).length,
         styles: nonDefault,
       };
     },
-    { sel: selector, filterMode: filter, props: properties },
+    { filterMode: filter, props: properties },
   );
 }
 
 async function getStylesWithSource(
   page: Page,
   context: BrowserContext,
-  selector: string,
+  el: Locator,
   filter: "all" | "non-default",
   properties?: string[],
   includeInherited?: boolean,
 ): Promise<StylesResult> {
+  // CDP finds nodes by CSS only, so give it the element's child-index path from <html>.
+  const selector = await el.evaluate((node) => {
+    const parts: string[] = [];
+    for (let e: Element | null = node; e && e.parentElement; e = e.parentElement) {
+      parts.unshift(`${e.tagName.toLowerCase()}:nth-child(${Array.from(e.parentElement.children).indexOf(e) + 1})`);
+    }
+    return ["html", ...parts].join(" > ");
+  });
   const cdp = await context.newCDPSession(page);
 
   // Collect stylesheet headers as they are reported during CSS.enable
@@ -234,15 +223,7 @@ async function getStylesWithSource(
       selector,
     });
 
-    if (!nodeId) {
-      return {
-        selector,
-        tag: "",
-        propertyCount: 0,
-        styles: {},
-        warning: `No element found matching selector: ${selector}`,
-      };
-    }
+    if (!nodeId) throw new Error(`Couldn't find the element through the DevTools protocol at ${selector}.`);
 
     // Get tag name
     const { node } = await cdp.send("DOM.describeNode", { nodeId });
@@ -447,16 +428,15 @@ async function getStylesWithSource(
     }
 
     const result: StylesResult = {
-      selector,
       tag,
-      propertyCount: Object.keys(styles).length,
+      property_count: Object.keys(styles).length,
       styles,
     };
     if (filter === "non-default" && !properties) {
-      result.totalComputed = Object.keys(computedMap).length;
+      result.total_computed = Object.keys(computedMap).length;
     }
     if (inheritedChain && inheritedChain.length > 0) {
-      result.inheritedChain = inheritedChain;
+      result.inherited_chain = inheritedChain;
     }
 
     return result;

@@ -46,7 +46,7 @@ try {
 
   check(logged(await regsOf(sessionManager.getPage(withScript.session_id))), "the session's main tab runs it before the page's scripts");
   await sessionManager.addTab(withScript.session_id, "t2", page("t2"));
-  check(logged(await regsOf(sessionManager.getPage(withScript.session_id, "t2"))), "a tab from open_tab runs it");
+  check(logged(await regsOf(sessionManager.getPage(withScript.session_id, "t2"))), "a tab from tabs open runs it");
 
   const otherMain = sessionManager.getPage(other.session_id);
   await otherMain.goto(page("other-main-2"));
@@ -57,7 +57,7 @@ try {
   await loose.goto(page("loose"));
   check(await regsOf(loose) === null, "a tab no session owns doesn't run it");
 
-  console.log("\n=== claim_tab, then close_session ===");
+  console.log("\n=== tabs claim, then close_session ===");
   await sessionManager.claimTab({ session_id: withScript.session_id, url_pattern: "loose" });
   await wait(500);
   await loose.goto(page("loose-claimed"));

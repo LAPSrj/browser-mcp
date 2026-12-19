@@ -8,7 +8,7 @@ import type { OpenSessionOptions } from "./sessions.js";
 
 // Page watches that outlive the agent, the MCP server and a reboot.
 //
-// watch_page saves a watch folder (~/.browser-mcp/watches/<name>/) with the
+// watches action "watch" saves a watch folder (~/.browser-mcp/watches/<name>/) with the
 // page, the selector and the session's open options, and returns a command.
 // `browser-mcp watch --name=<name>` starts a background watcher process for
 // it when none is running (the first run, after a crash, after a reboot),
@@ -111,7 +111,7 @@ const ROOTS_FN = `function () {
   return roots;
 }`;
 
-/** Reads the page. Shared by watch_page's first snapshot and the watcher's page script. */
+/** Reads the page. Shared by the watch action's first snapshot and the watcher's page script. */
 const SNAPSHOT_FN = `function (cfg, roots) {
   const norm = (s) => String(s == null ? "" : s).replace(/\\s+/g, " ").trim().slice(0, ${MAX_TEXT});
   const all = (sel) => roots.flatMap((r) => Array.from(r.querySelectorAll(sel)));
@@ -603,7 +603,7 @@ export async function runWatchCli(command: string, params: Record<string, unknow
   const name = checkName(params.name);
   if (!readSpec(name)) {
     const names = listWatchNames();
-    return finish("ERROR", `No watch named "${name}". ${names.length ? `Watches: ${names.join(", ")}.` : "There are no watches."} Create one with the watch_page tool.`);
+    return finish("ERROR", `No watch named "${name}". ${names.length ? `Watches: ${names.join(", ")}.` : "There are no watches."} Create one with watches({ action: "watch" }).`);
   }
   const wait = params.wait === true || params.follow === true;
   const follow = params.follow === true;

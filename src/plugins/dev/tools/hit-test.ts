@@ -1,11 +1,9 @@
 import type { Page, Frame } from "playwright";
 import { hasFramePierce } from "../../../utils/locator.js";
 import { frameContentBox, framePath, locate } from "../../../utils/frames.js";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
-import { sessionManager } from "../../../core/sessions.js";
+import { withTarget, type TargetParams } from "../../../utils/target.js";
+import { json, err, withNotes } from "../../../utils/result.js";
+import { firstMatch, matchFields } from "./first-match.js";
 
 // hit_test — geometric reachability probe. Answers "if a user tapped/clicked at
 // this point, what element actually receives it?" by computing a viewport point
@@ -16,21 +14,12 @@ import { sessionManager } from "../../../core/sessions.js";
 // type=file> sitting BELOW its trigger at a lower z-index, or mispositioned, so
 // a genuine tap never lands on it). This is the ONE part of that bug verifiable
 // on a real iOS device via the DOM — it needs no file chooser, so it runs where
-// click_to_upload can't. Also general: "is this control covered by an overlay?"
+// upload_file with via "click" can't. Also general: "is this control covered by an overlay?"
 
-export interface HitTestParams extends BrowserStackTarget {
-  url?: string;
-  session_id?: string;
-  tab_id?: string;
-  browser?: BrowserName;
-  viewport?: { width: number; height: number };
-  useBrowserStack?: boolean;
-  actions?: AnyAction[];
-  waitForNetworkIdle?: boolean;
-  delay?: number;
+export interface HitTestParams extends TargetParams {
   /** Element whose center to test, AND the intended hit target when expect_selector is omitted. */
   selector?: string;
-  /** Explicit viewport point (alternative to selector's center). */
+  /** Explicit point in page px (alternative to selector's center). */
   x?: number;
   y?: number;
   /** Selector the tap is expected to resolve to (defaults to `selector`). */
@@ -213,22 +202,19 @@ async function followFrames(page: Page, x: number, y: number, stackDepth: number
   return hits;
 }
 
-// hit_test for a target inside an iframe: probe the page at the target's
-// center (or x/y), follow the iframes there, and check whether the innermost
-// topmost element is the target. Null when the selector matches nothing.
-async function hitTestInFrame(
+// hit_test through Playwright locators, for selectors document.querySelector
+// can't read (role=, text=, iframes with ` >>> `, or a match only inside an
+// iframe): probe the page at the target's center (or x/y), follow the iframes
+// there, and check whether the innermost topmost element is the target.
+async function hitTestByLocator(
   page: Page,
   selector: string,
   x: number | undefined,
   y: number | undefined,
   expectSelector: string | undefined,
   stackDepth: number,
-): Promise<Record<string, unknown> | null> {
-  if (expectSelector) {
-    return { error: "expect_selector isn't supported when the target is inside an iframe; leave it out to test the target itself." };
-  }
+): Promise<Record<string, unknown>> {
   const { locator, selector: used } = await locate(page, selector);
-  if ((await locator.count()) === 0) return null;
   const handle = await locator.first().elementHandle({ timeout: 5000 }).catch(() => null);
   const rect = handle ? await handle.boundingBox() : null;
   if (!handle || !rect) return { error: `selector "${used}" matched an element that isn't laid out (hidden or detached)` };
@@ -239,104 +225,135 @@ async function hitTestInFrame(
   })));
   const frames = await followFrames(page, px, py, stackDepth);
   const innermost = frames[frames.length - 1];
-  const targetFrame = await handle.ownerFrame();
-  let reachesTarget = false;
-  if (innermost && targetFrame && innermost.frame === (await framePath(targetFrame))) {
-    reachesTarget = await handle.evaluate((t, pt) => {
+  // The frame whose document the point finally lands in, and the point there.
+  const landing = innermost ? { frame: innermost.frame, point: innermost.point } : { frame: "", point: { x: px, y: py } };
+  const framePathOf = async (f: Frame | null) => (!f || f === page.mainFrame() ? "" : framePath(f));
+  const reaches = async (h: typeof handle) => {
+    if (!h || (await framePathOf(await h.ownerFrame())) !== landing.frame) return false;
+    return h.evaluate((t, pt) => {
       const hit = document.elementFromPoint(pt.x, pt.y);
       return !!hit && (hit === t || t.contains(hit) || hit.contains(t));
-    }, innermost.point).catch(() => false);
+    }, landing.point).catch(() => false);
+  };
+  const reachesTarget = await reaches(handle);
+  let expect: Record<string, unknown> | null = null;
+  if (expectSelector) {
+    const e = await locate(page, expectSelector);
+    const eh = (await e.locator.count()) > 0 ? await e.locator.first().elementHandle({ timeout: 5000 }).catch(() => null) : null;
+    expect = { selector: e.selector, found: !!eh, reaches_expected: eh ? await reaches(eh) : false };
   }
   return {
     point: { x: Math.round(px), y: Math.round(py) },
-    basedOn: x !== undefined && y !== undefined ? "explicit" : "selector-center",
-    inViewport: top.inViewport,
+    based_on: x !== undefined && y !== undefined ? "explicit" : "selector-center",
+    in_viewport: top.inViewport,
     target: { selector: used, rect },
     topmost: top.topmost,
     stack: top.stack,
-    frames,
+    ...(frames.length > 0 ? { frames } : {}),
+    expect,
     verdict: {
-      reachesTarget,
-      coveredBy: reachesTarget ? null : (innermost ? { frame: innermost.frame, element: innermost.topmost } : top.topmost),
+      reaches_target: reachesTarget,
+      covered_by: reachesTarget ? null : (innermost ? { frame: innermost.frame, element: innermost.topmost } : top.topmost),
+      ...(expect ? { tap_would_hit_file_input: expect.reaches_expected } : {}),
     },
   };
 }
 
+/** True when the page's document.querySelector accepts the selector (string in, string out for BrowserStack devices). */
+async function isPlainCss(page: Page, selector: string): Promise<boolean> {
+  if (hasFramePierce(selector)) return false;
+  const r = await page.evaluate((s: string) => {
+    try {
+      document.querySelector(s);
+      return "1";
+    } catch {
+      return "0";
+    }
+  }, selector);
+  return r === "1";
+}
+
+/** The in-page result's keys in snake_case. */
+function snakeKeys(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(snakeKeys);
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(
+    Object.entries(v as Record<string, unknown>).map(([k, val]) => [k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`), snakeKeys(val)]),
+  );
+}
+
 export async function hitTestTool(params: HitTestParams) {
-  const {
-    url,
-    session_id,
-    tab_id,
-    browser = "chromium" as BrowserName,
-    viewport = { width: 1280, height: 720 },
-    useBrowserStack = false,
-    actions = [],
-    waitForNetworkIdle = true,
-    delay = 0,
-    selector,
-    x,
-    y,
-    expect_selector,
-    stack_depth = 8,
-  } = params;
+  const { selector, x, y, expect_selector, stack_depth = 8 } = params;
 
   if (!selector && (x === undefined || y === undefined)) {
-    return { content: [{ type: "text" as const, text: "hit_test: provide `selector` (its center is tested) or both `x` and `y`." }], isError: true };
-  }
-  if (!session_id && !url) {
-    return { content: [{ type: "text" as const, text: "hit_test: url is required when session_id is not provided." }], isError: true };
+    return err("hit_test: provide `selector` (its center is tested) or both `x` and `y`.");
   }
 
-  let page: Page;
-  let cleanup: (() => Promise<void>) | null = null;
-  let usedSession = false;
+  return withTarget(params, { tool: "hit_test" }, async ({ page }) => {
+    let match: Record<string, unknown> = {};
+    const m = selector ? await firstMatch(page, selector) : null;
+    if (selector && !m) return err(`hit_test: ${selector} matches nothing on the page.`);
+    if (selector && m) match = matchFields(selector, m);
 
-  if (session_id) {
-    sessionManager.touch(session_id);
-    page = sessionManager.getPage(session_id, tab_id);
-    usedSession = true;
-  } else {
-    const session = await launchSession({ browser, viewport, useBrowserStack, ...pickBrowserStack(params) });
-    page = session.page;
-    cleanup = () => closeSession(session);
-  }
-
-  try {
-    if (url) await navigateTo(page, url, waitForNetworkIdle);
-
-    let actionStopMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt } = await runActions(page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
+    // x/y and every position in the result are page px, like every other
+    // tool. The probe itself works in window px, so bring the point (or the
+    // element, as click does) into the window first.
+    const notes: string[] = [];
+    let wx: number | undefined;
+    let wy: number | undefined;
+    if (x !== undefined && y !== undefined) {
+      const s = JSON.parse(await page.evaluate(scrollPointIntoView, JSON.stringify({ x, y })));
+      if (s.scrolled) notes.push(`Scrolled the page to x=${s.sx} y=${s.sy} so the point is in the window.`);
+      wx = x - s.sx;
+      wy = y - s.sy;
+    } else if (m) {
+      await m.locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
     }
-    if (delay > 0) await page.waitForTimeout(delay);
+    const scroll = JSON.parse(await page.evaluate(() => JSON.stringify({ x: window.scrollX, y: window.scrollY })));
 
     // runHitTest is an arrow taking a JSON-string arg and returning a JSON
     // string — see its note for the BrowserStack real-device-bridge quirks
     // this works around. null (not undefined) for absent values.
     const probe = (sel: string | null) => page.evaluate(runHitTest, JSON.stringify({
       selector: sel,
-      x: x ?? null,
-      y: y ?? null,
+      x: wx ?? null,
+      y: wy ?? null,
       expectSelector: expect_selector ?? null,
       stackDepth: stack_depth,
     }));
-    // A selector that reaches into an iframe (` >>> `), or that matches only
-    // inside one, can't go through document.querySelector on the page.
-    let result: any = selector && hasFramePierce(selector) ? null : JSON.parse(await probe(selector ?? null));
-    if (selector && (result === null || /matched no element/.test(result.error ?? ""))) {
-      const framed = await hitTestInFrame(page, selector, x, y, expect_selector, stack_depth);
-      result = framed ?? result ?? { error: `selector "${selector}" matched no element` };
-    } else if (result && !result.error) {
-      const frames = await followFrames(page, result.point.x, result.point.y, stack_depth);
-      if (frames.length > 0) result.frames = frames;
-    }
 
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-    content.push({ type: "text", text: JSON.stringify({ session: usedSession ? "reused" : "ephemeral", ...result }, null, 2) });
-    return { content };
-  } finally {
-    if (cleanup) await cleanup();
-  }
+    let result: any;
+    if (selector && m) {
+      // Plain CSS in the page's own document runs in-page in one call, which
+      // also works on BrowserStack real devices; anything else goes through locators.
+      const inPage =
+        m.selector === selector &&
+        (await isPlainCss(page, selector)) &&
+        (expect_selector === undefined || (await isPlainCss(page, expect_selector)));
+      result = inPage
+        ? snakeKeys(JSON.parse(await probe(selector)))
+        : await hitTestByLocator(page, selector, wx, wy, expect_selector, stack_depth);
+    } else {
+      result = snakeKeys(JSON.parse(await probe(null)));
+    }
+    if (result.error) return err(`hit_test: ${result.error}`);
+    if (!result.frames) {
+      const frames = await followFrames(page, result.point.x, result.point.y, stack_depth);
+      if (frames.length > 0) result.frames = snakeKeys(frames);
+    }
+    result.point = { x: result.point.x + scroll.x, y: result.point.y + scroll.y };
+    if (result.target?.rect) {
+      const r = result.target.rect;
+      result.target.rect = { x: r.x + scroll.x, y: r.y + scroll.y, width: r.width, height: r.height };
+    }
+    return withNotes(json({ ...match, ...result }), notes);
+  });
 }
+
+/** Scroll so a page-px point is in the window, unless it already is; returns the scroll position. */
+const scrollPointIntoView = (argsJson: string): string => {
+  const { x, y } = JSON.parse(argsJson) as { x: number; y: number };
+  const inside = x >= window.scrollX && y >= window.scrollY && x < window.scrollX + innerWidth && y < window.scrollY + innerHeight;
+  if (!inside) window.scrollTo({ left: x - innerWidth / 2, top: y - innerHeight / 2, behavior: "instant" as ScrollBehavior });
+  return JSON.stringify({ scrolled: !inside, sx: window.scrollX, sy: window.scrollY });
+};

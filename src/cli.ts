@@ -1,15 +1,10 @@
-import { screenshotTool } from "./core/screenshot.js";
-import { elementScreenshotTool } from "./core/element-screenshot.js";
-import { allPrimitives } from "./core/primitives.js";
+import { allPrimitives, type PrimitiveDef } from "./core/primitives.js";
 import type { PluginRegistry } from "./plugins/registry.js";
 import { resolveModes, stripUse, type UseParam } from "./utils/resolve-modes.js";
 import { toolContextStorage, createToolContext } from "./utils/browser.js";
 import { applyResultPath } from "./utils/result-file.js";
-
-const primitiveDefs = allPrimitives();
-const PRIMITIVE_NAMES = Object.keys(primitiveDefs);
-const STATIC_CORE = ["multi_screenshot", "element_screenshot", "list_modes"] as const;
-const CORE_TOOLS = [...STATIC_CORE, ...PRIMITIVE_NAMES];
+import { setBaseUrl } from "./utils/url.js";
+import { normalizeArgs } from "./server.js";
 
 function printUsage(pluginTools: string[] = []): void {
   const pluginSection =
@@ -23,45 +18,24 @@ Usage:
   browser-mcp <tool> [options]     Run a tool directly
   browser-mcp                      Start as MCP server (stdio)
 
+Each CLI command is its own process, so sessions close when it exits: page
+tools run with --url in a one-shot browser.
+
 Core tools:
-  multi_screenshot        Take screenshots of a URL (one-shot, multi-browser/viewport)
-  element_screenshot      Screenshot a specific element
+  screenshot              Capture the window, full page, a clip or one element (--browsers/--viewports for several)
+  navigate                Go to a URL and return its status and title
+  dom_query               Read elements: rect, text, html, attributes, computed styles
+  page_metadata           Title, meta tags, Open Graph, favicon (--json_ld=true for JSON-LD blocks)
+  save_page               Save the page as PDF or HTML (--format=pdf|html)
+  click, type_text, press_key, hover, scroll, drag, select_option, check, upload_file
+  wait                    Wait for --ms, --selector, --url_pattern or --load_state
   list_modes              List plugin-provided modes available via --use
 
-Session lifecycle:
-  open_session            Open a persistent session (reusable across calls). Returns session_id.
-  close_session           Close a persistent session. Returns video paths if recorded.
-  list_sessions           List open sessions with TTLs and tabs.
+Session tools (MCP server only; a CLI process can't keep a session):
+  open_session, close_session, list_sessions, set_window, emulate_media,
+  tabs, cookies, storage, downloads, list_prompts, respond_prompt, watches
 
-Navigation:
-  navigate                Go to a URL (session_id optional; one-shot browser when omitted)
-  wait                    Sleep
-
-Page primitives (session-only):
-  go_back, go_forward, reload
-  click, type_text, press_key, hover, scroll, drag
-  select_option, check, uncheck, upload_file, click_to_upload, drop_to_upload
-  wait_for_selector, wait_for_url, wait_for_load_state
-
-Reads (session-only):  get_text, get_attribute, get_html, get_url
-
-Tabs (session-only):
-  open_tab, switch_tab, list_tabs, close_tab
-
-Cookies + storage (session-only):
-  get_cookies, set_cookies, clear_cookies
-  get_storage, set_storage, clear_storage
-
-Capture + save (session-only):
-  save_pdf, save_html
-
-Dialogs:
-  handle_next_dialog
-
-Downloads (session-only):
-  wait_for_download, list_downloads, set_download_dir
-
-Page watches (create one with the watch_page MCP tool):
+Page watches (create one with the watches MCP tool, action "watch"):
   watch --name=<name>     Start the watcher if it isn't running, print new events as JSON lines,
                           end with VERDICT: EVENTS | NONE | TIMEOUT | ENDED | ERROR (exit 0/0/2/3/1)
         --wait            Wait for the next event when there are none
@@ -73,23 +47,21 @@ ${pluginSection}
 Options are passed as --key=value or --key value. JSON values are supported.
 
 Plugins:
-  dev                   Enables dev tools (evaluate_script, console_capture,
-                        network_log, dom_snapshot, accessibility_snapshot,
-                        computed_styles, performance_metrics, visual_diff,
-                        compare_screenshot, compare_element, schema_extract,
-                        page_metadata).
+  dev                   Developer tools (evaluate_script, page_log, compare,
+                        computed_styles, accessibility_snapshot, ...).
+  design-compare        design_audit.
   wp                    WordPress login session; registers the "wordpress" mode
                         for use= in any tool.
   wp-gutenberg          Gutenberg editor workflows (depends on wp).
                         Tools: wp-gutenberg_insert_block, wp-gutenberg_get_blocks, ...
 
 Use plugin-provided modes with --use=<mode>. Example:
-  BROWSER_MCP_PLUGINS=wp browser-mcp multi_screenshot --url=https://site.com/wp-admin/ --use=wordpress
+  BROWSER_MCP_PLUGINS=wp browser-mcp screenshot --url=https://site.com/wp-admin/ --use=wordpress
 
 Examples:
-  browser-mcp multi_screenshot --url=https://example.com
-  browser-mcp multi_screenshot --url=https://example.com --fullPage=true
-  browser-mcp element_screenshot --url=https://example.com --selector=h1
+  browser-mcp screenshot --url=https://example.com
+  browser-mcp screenshot --url=https://example.com --full_page=true
+  browser-mcp screenshot --url=https://example.com --selector=h1
   BROWSER_MCP_PLUGINS=dev browser-mcp evaluate_script --url=https://example.com --script="return document.title"
 `);
 }
@@ -136,7 +108,17 @@ export function parseArgs(args: string[]): Record<string, unknown> {
   return result;
 }
 
-export async function runCli(args: string[], registry?: PluginRegistry, outputDir = ".browser"): Promise<void> {  const toolName = args[0];
+export async function runCli(
+  args: string[],
+  registry?: PluginRegistry,
+  config: { outputDir?: string; baseUrl?: string } = {},
+): Promise<void> {
+  const toolName = args[0];
+  const outputDir = config.outputDir ?? ".browser";
+  setBaseUrl(config.baseUrl);
+  // Built after setBaseUrl, so url descriptions and relative URLs use the base URL.
+  const primitiveDefs = allPrimitives();
+  const CORE_TOOLS = ["list_modes", ...Object.keys(primitiveDefs)];
   const pluginToolNames = registry?.getTools().map((t) => t.name) ?? [];
 
   if (toolName === "--help" || toolName === "-h" || toolName === "help") {
@@ -164,18 +146,22 @@ export async function runCli(args: string[], registry?: PluginRegistry, outputDi
     console.error(`Error: ${(error as Error).message}`);
     process.exit(1);
   }
-  const { result_path: resultPath, ...toolParams }: Record<string, unknown> = stripUse(
+  const { result_path: resultPath, ...rest }: Record<string, unknown> = stripUse(
     params as { use?: UseParam },
   );
-  if (toolName === "list_modes") toolParams._registry = registry;
-  // Same default folder as the server (BROWSER_MCP_OUTPUT_DIR). Tools without
-  // a schema here (multi_screenshot, element_screenshot) take outputDir.
-  const schema = PRIMITIVE_NAMES.includes(toolName)
-    ? primitiveDefs[toolName].schema
-    : registry?.getTools().find((t) => t.name === toolName)?.schema;
-  for (const key of schema ? ["output_dir", "outputDir"].filter((k) => k in schema) : ["outputDir"]) {
-    toolParams[key] ??= outputDir;
+  let toolParams: Record<string, unknown> = rest;
+  // Same argument check as the server: camelCase names map to snake_case,
+  // unknown names fail, and output_dir defaults to BROWSER_MCP_OUTPUT_DIR.
+  const schema = primitiveDefs[toolName]?.schema ?? registry?.getTools().find((t) => t.name === toolName)?.schema;
+  if (schema) {
+    const n = normalizeArgs(toolName, new Set(Object.keys(schema)), toolParams, outputDir);
+    if ("error" in n) {
+      console.error(`Error: ${n.error}`);
+      process.exit(1);
+    }
+    toolParams = n.params;
   }
+  if (toolName === "list_modes") toolParams._registry = registry;
   const ctx = createToolContext(
     sessionHooks,
     typeof toolParams.url === "string" ? toolParams.url : undefined,
@@ -184,7 +170,7 @@ export async function runCli(args: string[], registry?: PluginRegistry, outputDi
   try {
     const result = await applyResultPath(
       await toolContextStorage.run(ctx, () =>
-        isCore ? runCoreTool(toolName, toolParams) : runPluginTool(toolName, toolParams, registry!),
+        isCore ? runCoreTool(primitiveDefs, toolName, toolParams) : runPluginTool(toolName, toolParams, registry!),
       ),
       typeof resultPath === "string" ? resultPath : undefined,
     );
@@ -203,33 +189,18 @@ export async function runCli(args: string[], registry?: PluginRegistry, outputDi
 }
 
 async function runCoreTool(
+  defs: Record<string, PrimitiveDef>,
   name: string,
   params: Record<string, unknown>,
 ): Promise<{ content: Array<{ type: string; [key: string]: unknown }> }> {
-  if (PRIMITIVE_NAMES.includes(name)) {
-    return await primitiveDefs[name].handler(params);
+  if (name !== "list_modes") return await defs[name].handler(params);
+  const registry = (params as { _registry?: PluginRegistry })._registry;
+  const modes = registry?.listModes() ?? [];
+  if (modes.length === 0) {
+    return { content: [{ type: "text", text: "No modes registered. Load plugins via BROWSER_MCP_PLUGINS." }] };
   }
-  switch (name) {
-    case "multi_screenshot":
-      return await screenshotTool(params as any);
-    case "element_screenshot":
-      return await elementScreenshotTool(params as any);
-    case "list_modes": {
-      const registry = (params as { _registry?: PluginRegistry })._registry;
-      const modes = registry?.listModes() ?? [];
-      if (modes.length === 0) {
-        return { content: [{ type: "text", text: "No modes registered. Load plugins via BROWSER_MCP_PLUGINS." }] };
-      }
-      const payload = modes.map((m) => ({
-        name: m.name,
-        plugin: m.pluginName,
-        description: m.description,
-      }));
-      return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
-    }
-    default:
-      throw new Error(`Unknown core tool: ${name}`);
-  }
+  const payload = modes.map((m) => ({ name: m.name, plugin: m.pluginName, description: m.description }));
+  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
 }
 
 async function runPluginTool(

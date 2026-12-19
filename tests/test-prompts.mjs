@@ -5,9 +5,9 @@
 // Playwright Chromium session and a local server:
 // 1. A click that opens confirm() returns instead of hanging, and the result
 //    lists the prompt. Page tools on that tab are refused until it's answered;
-//    list_tabs and list_prompts still work. respond_prompt accept makes
+//    tabs list and list_prompts still work. respond_prompt accept makes
 //    confirm() return true; a prompt() gets the agent's text.
-// 2. handle_next_dialog still answers the next dialog without holding it.
+// 2. respond_prompt with next: true still answers the next dialog without holding it.
 // 3. An HTTP Basic login holds the navigation: wrong credentials open a new
 //    prompt marked credentials_rejected, right ones load the page, dismiss
 //    gives the page the 401.
@@ -88,11 +88,18 @@ const evalValue = async (sid, script, extra = {}) => {
   try { return JSON.parse(first(r)); } catch { return first(r); }
 };
 const prompts = async (sid) => JSON.parse(first(await call("list_prompts", { session_id: sid })));
+/** The trimmed text of the first match, through dom_query. */
+const getText = async (sid, selector = "body") => {
+  const r = await call("dom_query", { session_id: sid, queries: [{ selector, fields: ["text"] }] });
+  return { r, text: JSON.parse(first(r)).results[0]?.element?.text };
+};
 
 let sid;
+let mainTab;
 try {
   const open = await call("open_session", { url: base });
   sid = JSON.parse(first(open)).session_id;
+  mainTab = JSON.parse(first(open)).active_tab_id;
   check(!open.isError && sid, "open_session", text(open));
 
   // -------------------------------------------------------------------------
@@ -100,12 +107,12 @@ try {
   const t0 = Date.now();
   const click = await call("click", { session_id: sid, selector: "#c" });
   check(Date.now() - t0 < 10000, "click that opens confirm() returns within 10s", Date.now() - t0);
-  check(/p\d+: confirm\(\) on tab main: "Delete post\?"/.test(text(click)), "click result lists the confirm", text(click));
+  check(new RegExp(`p\\d+: confirm\\(\\) on tab ${mainTab}: "Delete post\\?"`).test(text(click)), "click result lists the confirm", text(click));
 
   const shot = await call("screenshot", { session_id: sid });
-  check(shot.isError && /was not run: tab main has a confirm\(\) dialog waiting/.test(text(shot)), "screenshot on the tab is refused", text(shot));
-  const tabs = await call("list_tabs", { session_id: sid });
-  check(!tabs.isError && first(tabs).includes(base), "list_tabs still works", text(tabs));
+  check(shot.isError && new RegExp(`was not run: tab ${mainTab} has a confirm\\(\\) dialog waiting`).test(text(shot)), "screenshot on the tab is refused", text(shot));
+  const tabs = await call("tabs", { action: "list", session_id: sid });
+  check(!tabs.isError && first(tabs).includes(base), "tabs list still works", text(tabs));
 
   const waiting = await prompts(sid);
   check(waiting.length === 1 && waiting[0].kind === "dialog" && waiting[0].dialog_type === "confirm", "list_prompts shows the confirm", waiting);
@@ -120,8 +127,8 @@ try {
   check((await evalValue(sid, "return window.r")) === "Ada", "prompt() returned the agent's text");
 
   // -------------------------------------------------------------------------
-  console.log("2. handle_next_dialog");
-  await call("handle_next_dialog", { session_id: sid, action: "dismiss" });
+  console.log("2. respond_prompt next");
+  await call("respond_prompt", { session_id: sid, next: true, action: "dismiss" });
   const preset = await call("click", { session_id: sid, selector: "#c" });
   check(!preset.isError && !/Waiting for an answer/.test(text(preset)), "preset dialog is answered without holding", text(preset));
   check((await evalValue(sid, "return window.r")) === false, "confirm() returned false");
@@ -135,9 +142,9 @@ try {
   let [login] = await prompts(sid);
   check(login?.kind === "http_auth" && login.realm === "staging" && login.credentials_rejected === false, "list_prompts shows the login", login);
   await call("respond_prompt", { session_id: sid, prompt_id: login?.prompt_id, action: "dismiss" });
-  await call("wait_for_load_state", { session_id: sid });
-  const denied = await call("get_text", { session_id: sid });
-  check(first(denied).includes("denied"), "dismiss gives the page the 401", text(denied));
+  await call("wait", { session_id: sid, load_state: "load" });
+  const denied = await getText(sid);
+  check(denied.text?.includes("denied"), "dismiss gives the page the 401", text(denied.r));
 
   await call("navigate", { session_id: sid, url: `${base}/auth` });
   [login] = await prompts(sid);
@@ -148,9 +155,9 @@ try {
   [login] = await prompts(sid);
   check(login?.kind === "http_auth" && login.credentials_rejected === true, "wrong credentials open a new prompt marked rejected", login);
   await call("respond_prompt", { session_id: sid, prompt_id: login?.prompt_id, action: "accept", username: "agent", password: "secret" });
-  await call("wait_for_selector", { session_id: sid, selector: "#msg" });
-  const loggedIn = await call("get_text", { session_id: sid, selector: "#msg" });
-  check(first(loggedIn) === "logged in", "right credentials load the page", text(loggedIn));
+  await call("wait", { session_id: sid, selector: "#msg" });
+  const loggedIn = await getText(sid, "#msg");
+  check(loggedIn.text === "logged in", "right credentials load the page", text(loggedIn.r));
 
   // -------------------------------------------------------------------------
   console.log("4. permission requests");
@@ -182,10 +189,10 @@ try {
   // -------------------------------------------------------------------------
   console.log("4b. permission request from a cross-origin iframe, no page globals");
   await call("navigate", { session_id: sid, url: `${base}/embed` });
-  await call("wait_for_selector", { session_id: sid, selector: "#f >>> #geo" });
+  await call("wait", { session_id: sid, selector: "#f >>> #geo" });
   const globals = await evalValue(sid, "return Object.getOwnPropertyNames(window).filter((n) => /playwright|PermissionPrompt|binding__/i.test(n))");
   check(Array.isArray(globals) && globals.length === 0, "no binding globals on the page", globals);
-  const capture = call("console_capture", { session_id: sid, actions: [{ action: "wait", ms: 1500 }] });
+  const capture = call("page_log", { session_id: sid, network: false, actions: [{ action: "wait", ms: 1500 }] });
   await call("click", { session_id: sid, selector: "#f >>> #geo" });
   // The request reaches the server after the click returns.
   for (let i = 0; i < 25 && !(perm = (await prompts(sid))[0]); i++) await new Promise((r) => setTimeout(r, 200));
@@ -193,27 +200,27 @@ try {
   check(perm?.kind === "permission" && perm.permissions?.[0] === "geolocation" && perm.url === `http://localhost:${port}`,
     "the iframe's request is listed with the iframe's origin", perm);
   await call("respond_prompt", { session_id: sid, prompt_id: perm?.prompt_id, action: "dismiss" });
-  await call("wait_for_selector", { session_id: sid, selector: "body" });
+  await call("wait", { session_id: sid, selector: "body" });
   await new Promise((r) => setTimeout(r, 300));
   check((await evalValue(sid, "return window.g")) === "error 1", "dismiss: the iframe's geolocation call fails with PERMISSION_DENIED");
   const captured = text(await capture);
-  check(!captured.includes("__browserMcp:"), "console_capture doesn't list browser-mcp's own messages", captured);
+  check(!captured.includes("__browserMcp:"), "page_log doesn't list browser-mcp's own messages", captured);
   await call("navigate", { session_id: sid, url: base });
 
   // -------------------------------------------------------------------------
   console.log("5. other tabs, list_sessions, close");
-  await call("open_tab", { session_id: sid, tab_id: "other", url: base });
-  await call("switch_tab", { session_id: sid, tab_id: "main" });
-  await call("click", { session_id: sid, tab_id: "other", selector: "#c" });
-  const onMain = await call("get_text", { session_id: sid, selector: "#c" });
-  check(!onMain.isError && first(onMain) === "confirm" && /tab other/.test(text(onMain)), "a call on main runs and lists the dialog on tab other", text(onMain));
+  await call("tabs", { action: "open", session_id: sid, tab_id: "other", url: base });
+  await call("tabs", { action: "switch", session_id: sid, tab_id: mainTab });
+  await call("click", { tab_id: "other", selector: "#c" });
+  const onMain = await getText(sid, "#c");
+  check(!onMain.r.isError && onMain.text === "confirm" && /tab other/.test(text(onMain.r)), "a call on the first tab runs and lists the dialog on tab other", text(onMain.r));
   const sessions = JSON.parse(first(await call("list_sessions", {})));
   check(sessions.find((s) => s.session_id === sid)?.prompts?.length === 1, "list_sessions shows the waiting prompt", sessions);
-  await call("open_tab", { session_id: sid, tab_id: "third", url: base });
-  await call("click", { session_id: sid, tab_id: "third", selector: "#c" });
-  const closedTab = await call("close_tab", { session_id: sid, tab_id: "third" });
+  await call("tabs", { action: "open", session_id: sid, tab_id: "third", url: base });
+  await call("click", { tab_id: "third", selector: "#c" });
+  const closedTab = await call("tabs", { action: "close", tab_id: "third" });
   const left = await prompts(sid);
-  check(!closedTab.isError && left.length === 1 && left[0].tab_id === "other", "close_tab with a held dialog drops its prompt", { closedTab: text(closedTab), left });
+  check(!closedTab.isError && left.length === 1 && left[0].tab_id === "other", "tabs close with a held dialog drops its prompt", { closedTab: text(closedTab), left });
   const t1 = Date.now();
   const closed = await call("close_session", { session_id: sid });
   check(!closed.isError && Date.now() - t1 < 15000, "close_session with a held dialog", text(closed));

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Smoke: pause_session + resume_session round-trip preserves cookies +
- * localStorage. Refuses on attach_cdp and record_video sessions.
+ * Smoke: close_session({ save: true }) + open_session({ snapshot }) round-trip
+ * preserves cookies + localStorage (sessionManager.pauseSession /
+ * resumeSession). Refuses on attach_cdp and record_video sessions.
  *
  * Run after `npm run build`.
  */
@@ -44,8 +45,8 @@ async function main() {
   if (!beforeCookies.find((c) => c.name === "bm-pause-cookie")) fail("cookie didn't plant");
   ok("planted cookies + localStorage in session 1");
 
-  // ---- 2. pause_session — should close the session and return the snapshot ----
-  log("Test 2 — pause_session returns snapshot + closes session");
+  // ---- 2. close_session save — should close the session and return the snapshot ----
+  log("Test 2 — close_session save returns snapshot + closes session");
   const paused = await sessionManager.pauseSession(s1.session_id);
   if (!paused.snapshot) fail("snapshot missing on pause result");
   if (!paused.snapshot.storage_state) fail("snapshot.storage_state missing");
@@ -61,11 +62,11 @@ async function main() {
     ok("original session is gone (as expected)");
   }
 
-  // ---- 3. resume_session — should hydrate cookies + localStorage ----
-  log("Test 3 — resume_session restores storage_state");
+  // ---- 3. open_session snapshot — should hydrate cookies + localStorage ----
+  log("Test 3 — open_session snapshot restores storage_state");
   const s2 = await sessionManager.resumeSession({ snapshot: paused.snapshot });
   log(`resumed session_id=${s2.session_id}`);
-  if (s2.session_id === s1.session_id) fail("resume_session returned the OLD session_id; should be NEW");
+  if (s2.session_id === s1.session_id) fail("open_session snapshot returned the OLD session_id; should be NEW");
 
   const page2 = sessionManager.getPage(s2.session_id);
   if (!page2.url().startsWith(baseUrl)) fail(`resumed page url is ${page2.url()}, expected ${baseUrl}`);
@@ -80,7 +81,7 @@ async function main() {
   await sessionManager.close(s2.session_id);
 
   // ---- 4. Refuse on record_video ----
-  log("Test 4 — pause_session refuses on record_video session");
+  log("Test 4 — close_session save refuses on record_video session");
   const s3 = await sessionManager.open({ url: "data:text/html,<h1>video</h1>", record_video: true });
   let videoRefused = false;
   try { await sessionManager.pauseSession(s3.session_id); }
@@ -89,11 +90,11 @@ async function main() {
     if (!/record_video/.test(e.message)) fail(`expected record_video in error message, got: ${e.message}`);
   }
   if (!videoRefused) fail("expected pause to throw on record_video session");
-  ok("pause_session correctly refused record_video session");
+  ok("close_session save correctly refused record_video session");
   await sessionManager.close(s3.session_id);
 
-  // ---- 5. resume_session rejects malformed snapshot ----
-  log("Test 5 — resume_session rejects empty / malformed snapshot");
+  // ---- 5. open_session snapshot rejects malformed snapshot ----
+  log("Test 5 — open_session snapshot rejects empty / malformed snapshot");
   let badSnapRefused = false;
   try { await sessionManager.resumeSession({ snapshot: {} }); }
   catch (e) {
@@ -101,7 +102,7 @@ async function main() {
     if (!/snapshot/.test(e.message)) fail(`expected snapshot in error message, got: ${e.message}`);
   }
   if (!badSnapRefused) fail("expected resume to throw on empty snapshot");
-  ok("resume_session correctly refused malformed snapshot");
+  ok("open_session snapshot correctly refused malformed snapshot");
 
   log("\n===== ALL CHECKS PASSED =====");
 }

@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
 import { z } from "zod";
 import type { Page } from "playwright";
-import type { ScreenshotPlugin, PluginContext, PluginConfigSchema, ResolvedPluginConfig, ToolResponse } from "../types.js";
+import type { ScreenshotPlugin, PluginContext, PluginConfigSchema, ResolvedPluginConfig } from "../types.js";
 import { sessionManager } from "../../core/sessions.js";
 import { locate, frameNote } from "../../utils/frames.js";
 import { typeText } from "../../utils/input.js";
+import { pageTargetFields } from "../../utils/schemas.js";
+import { withTarget } from "../../utils/target.js";
+import { ok, err as fail, type ToolResult as ToolResponse } from "../../utils/result.js";
 import { loadCustomConfig, fillArgv, targetParam, type CustomTool } from "./config.js";
 
 // Tools defined by a JSON file (see config.ts). Fill steps type a command's
@@ -13,8 +16,6 @@ import { loadCustomConfig, fillArgv, targetParam, type CustomTool } from "./conf
 const DEFAULT_TIMEOUT_MS = 15000;
 const STDERR_CAP = 500;
 
-const ok = (text: string): ToolResponse => ({ content: [{ type: "text", text }] });
-const fail = (text: string): ToolResponse => ({ content: [{ type: "text", text }], isError: true });
 
 interface RunResult { code: number; stdout: string; stderr: string }
 
@@ -109,11 +110,8 @@ async function returnTool(page: Page, tool: CustomTool, p: Record<string, string
   return ok(r.stdout.trim());
 }
 
-function toolSchema(tool: CustomTool): Record<string, unknown> {
-  const shape: Record<string, unknown> = {
-    session_id: z.string().describe("open_session id"),
-    tab_id: z.string().optional().describe("Session tab (default: active)"),
-  };
+function toolSchema(tool: CustomTool, urlDescription: string): Record<string, unknown> {
+  const shape: Record<string, unknown> = { ...pageTargetFields({ urlDescription }) };
   for (const [name, def] of Object.entries(tool.params ?? {})) {
     shape[name] = def.required ? z.string().describe(def.description) : z.string().optional().describe(def.description);
   }
@@ -136,19 +134,23 @@ const customPlugin: ScreenshotPlugin = {
 
   register(ctx: PluginContext, resolved: ResolvedPluginConfig): void {
     const config = loadCustomConfig(resolved.configFile);
+    // Plugins register before the server records its base URL, so read it from the config here.
+    const baseUrl = ctx.config.baseUrl;
+    const urlDescription = baseUrl ? `Absolute URL or path relative to ${baseUrl}` : "Absolute URL";
     for (const [name, tool] of Object.entries(config.tools)) {
       const note = tool.fill ? " Types each value into the field you name and never returns it." : "";
       ctx.registerTool({
         name,
         description: tool.description + note,
-        schema: toolSchema(tool),
-        handler: async (p) => {
-          if (tool.fill && sessionManager.isTracing(p.session_id)) {
-            return fail("A trace is recording on this session and would save the typed values. Call trace_stop first.");
-          }
-          const page = ctx.core.getSessionPage(p.session_id, p.tab_id);
-          return tool.fill ? fillTool(page, tool, p) : returnTool(page, tool, p);
-        },
+        schema: toolSchema(tool, urlDescription),
+        // Typing into a one-shot browser's page is lost when it closes, unless keep_session.
+        handler: async (p) =>
+          withTarget(p, { tool: name, changes_page: !!tool.fill }, async (t) => {
+            if (tool.fill && sessionManager.isTracing(t.session_id)) {
+              return fail('A trace is recording on this session and would save the typed values. Stop it first (trace, action "stop").');
+            }
+            return tool.fill ? fillTool(t.page, tool, p) : returnTool(t.page, tool, p);
+          }),
       });
     }
   },

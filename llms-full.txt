@@ -6,19 +6,20 @@ This file is the consumer-facing manual for agents that *invoke* browser-mcp too
 
 ## TL;DR {#tldr}
 
-- Browser primitives (navigate, click, screenshot, evaluate, ...) plus four pluggable domains: `dev`, `design-compare`, `wp`, `wp-gutenberg`. Each plugin registers tools. `screenshot` is the session-bound screenshot tool; `multi_screenshot` is the ephemeral multi-browser variant.
+- Browser primitives (navigate, click, screenshot, evaluate, ...) plus four pluggable domains: `dev`, `design-compare`, `wp`, `wp-gutenberg`. Each plugin registers tools. `screenshot` is the one screenshot tool: the window, the full page, a clip or one element, in a one-shot browser or a session tab, in one or several browsers and viewports.
 - A **mode** is a session-level auth/setup bundle that a plugin can also register (e.g. `wp` registers the `wordpress` mode that injects WordPress admin auth into the BrowserContext). Modes are NOT a gate on which tools are available — they layer hooks onto sessions. `mcp__browser__list_modes` enumerates registered modes.
-- Tools that take a `url` accept an optional `session_id` to attach to a persistent context (from `open_session`); without it each call spins an ephemeral session and discards it on return. Tools that act on an already loaded page (click, type_text, get_text, reload, save_pdf, ...) have no `url` and require `session_id`.
-- Comparison tools (`compare_element`, `compare_screenshot`, `visual_diff`, `design_audit`) report different score conventions and accept different mask APIs — see § Cross-cutting concepts before mixing them.
+- Every tool that works on a page picks it the same way: `url` (a one-shot browser, discarded when the call ends), `session_id` (the session's active tab), or `tab_id` (works alone, because tab ids are unique across sessions); see § Page fields. A call with `url` plus `session_id` or `tab_id` navigates that tab first.
+- Comparison tools (`compare`, `align_elements`, `design_audit`, `wp-gutenberg_screenshot_block` with `expected`) name their sides `actual` (what you check) and `expected` (what it should match). Each side is a PNG or a live page, and every diff has the same fields; see § Compare-tool selection.
 - `align_elements` is a measurement tool, not a comparison tool: it returns the per-element (dx, dy) translation that best matches the reference, grounded in pixel SAD over the live screenshot. Use it when DOM-reported coordinates are suspect — see § Surfaces › `align_elements`.
-- All coordinates the tool produces or consumes are **HTML viewport pixels**. Values from non-viewport sources (Figma canvas, Figma node-relative) carry their own coordinate frame and must be converted before they cross the API boundary — see § Coordinate spaces.
+- Captures, clips, masks and the element boxes in comparison results are in **page pixels**: measured from the page's top-left corner, not the window. Values from non-page sources (Figma canvas, Figma node-relative) carry their own coordinate frame and must be converted before they cross the API boundary; see § Coordinate spaces.
+- Every parameter and result key is snake_case. The main result of a call is `content[0]`; warnings and notes follow it as separate text parts.
 
 ## Plugins and modes {#modes-and-plugins}
 
 The server boots with a plugin set defined by the `BROWSER_MCP_PLUGINS` env var (comma-separated, e.g. `dev,wp,wp-gutenberg,design-compare`). Each plugin can:
 
 - **Register tools** (the `mcp__browser__*` surface). A tool is available whenever its registering plugin is loaded — there's no per-tool mode gate.
-- **Register modes** as session-level auth/setup bundles. A mode is a set of hooks (e.g. inject auth cookies before any tool runs in this session) that consumers opt into per session. Currently the `wp` plugin registers the `wordpress` mode (WordPress admin auth injection; the site is picked from the call's full `url`, else the first site) plus one `wordpress:<name>` mode per `WP_SITES` site; no other plugin registers a mode. Mode names are case-insensitive.
+- **Register modes** as session-level auth/setup bundles. A mode is a set of hooks (e.g. inject auth cookies before any tool runs in this session) that consumers opt into with the `use` parameter. `use` applies when a call opens a browser: a one-shot page call or `open_session` (so a session can start logged in). With `session_id` or `tab_id`, or with `attach_cdp`, it is an error. Currently the `wp` plugin registers the `wordpress` mode (WordPress admin auth injection; the site is picked from the call's full `url`, else the first site) plus one `wordpress:<name>` mode per `WP_SITES` site; no other plugin registers a mode. Mode names are case-insensitive.
 - **Declare required env vars and dependencies** on other plugins.
 
 **Tolerant loader.** A plugin with a missing required env var is silently skipped, and its dependents cascade-skip (e.g. `wp-gutenberg` skips when `wp` skips because neither `WP_URL` nor `WP_SITES` is set, or a site listed in `WP_SITES` has no `WP_URL_<NAME>`). Stderr carries the warning; the server still boots and unaffected plugins still work. Hard errors only fire on real config bugs (sealed registry, name collision, undeclared dependency, tool/action/mode collision).
@@ -31,250 +32,267 @@ The server boots with a plugin set defined by the `BROWSER_MCP_PLUGINS` env var 
 
 ## Command index {#command-index}
 
-Exhaustive list of `mcp__browser__*` tools by plugin. Tools marked **(contract)** have a deep treatment in § Surfaces; the rest are routine and have a one-line entry only. Use this table to pick the right tool, then dive to the contract section if the tool is non-trivial.
+Exhaustive list of `mcp__browser__*` tools by plugin. Tools marked **(contract)** have a deep treatment in § Surfaces; the rest are routine and have a one-line entry only. Use this table to pick the right tool, then dive to the contract section if the tool is non-trivial. The core, dev and design-compare tools total 41 (28 core, 12 dev, 1 design-compare); `wp-gutenberg` adds 9.
+
+### Core tools (always loaded)
+
+Every tool that works on a page takes the same page fields (§ Page fields): `url`, `session_id`, `tab_id`, `viewport`, `actions`, `wait_for_network_idle`, `delay`, plus the one-shot browser fields.
+
+| Tool | Purpose | Notes |
+|---|---|---|
+| `open_session`, `close_session`, `list_sessions` | persistent context lifecycle | `close_session({ save: true })` returns a `snapshot` that `open_session({ snapshot })` reopens as a new session (human-in-loop handover; see Snapshot contract); `close_session({ kill_browser: true, force? })` kills a shared attach_cdp browser (force-nuke); `list_sessions({ session_id })` adds `shared_browser` (coordination state of an attach_cdp browser, `null` otherwise) |
+| `set_window` | show the hidden attach_cdp browser window (front, with focus) for the user to log in or answer a prompt, then hide it again (Windows) | |
+| `emulate_media` | set the `prefers-reduced-motion`, `prefers-color-scheme`, `forced-colors` and `prefers-contrast` values every tab of a session reports | see Session contract |
+| `tabs` | tab control inside a session, by `action`: `open`, `switch`, `list`, `close`, `claim` | `claim` takes over an unowned tab of a shared attach_cdp browser; `list` with `include_other_agents` also lists orphans; a field the action doesn't take is an error naming the action |
+| `navigate` | URL navigation, or `history: "back" \| "forward" \| "reload"` on a tab | returns `url`, `status`, `title`, and actionable diagnostics on page load failures (cert errors, DNS, connection refused, HTTP 5xx); takes `wait_until`, not `wait_for_network_idle` |
+| `click`, `type_text`, `press_key`, `hover`, `scroll`, `drag` | input | each works with `url` (one-shot browser) too; `click` returns element metadata (tag, role, href, form action) + navigation result, with a note after the result for `force: true` on a disabled element; `click`/`hover`/`drag` aim at the middle of the part ancestors leave visible (`overflow: clip` and `contain: paint` included, which Playwright's own point misses); `click`/`hover` and their `actions` steps take `position` (px from the top-left inside the border) for a part another element doesn't cover; `press_key` takes `key` or `keys` and reports the focused element after each |
+| `select_option`, `check`, `upload_file` | form control | `check({ checked: false })` clears a checkbox. `upload_file` takes `via`: `"input"` (default) injects into an `<input>`, `"click"` clicks `selector` → file chooser (desktop only), `"drop"` drag-drops onto a dropzone (desktop) |
+| `wait` | sync | exactly one of `ms`, `selector` (with `state`), `url_pattern`, `load_state` |
+| `dom_query` | batched DOM read by selector with typed schema (text/rect/computed/attributes/html per query) | preferred over raw `evaluate_script` for element discovery and for reading text, attributes and HTML; `{ selector: "html", fields: ["html"] }` reads the whole document; `rect` is in page px |
+| `page_metadata` | `url`, title, meta tags, `og_tags`, favicon, lang; `json_ld: true` parses the JSON-LD blocks | |
+| `screenshot` | window, full page, clip or element (`selector`, `padding`) of a one-shot browser or a session tab; `browsers` / `viewports` capture every combination | returns `path`, size, `area`, `page_x`/`page_y`, `url`, `title`; returns an error on page load failure (cert, DNS, connection refused) |
+| `save_page` | `format: "pdf"` (Chromium only) or `"html"` | returns `{ path, bytes, url }` |
+| `cookies`, `storage` | cookies and localStorage / sessionStorage, by `action`: `get`, `set`, `clear` | `storage` takes `area: "local" \| "session"` |
+| `list_prompts`, `respond_prompt` | dialogs, permission requests and HTTP logins wait for the agent: list them, answer one, or with `next: true` pre-answer the next dialog | see Prompt contract |
+| `downloads` | file downloads by `action`: `wait` for one to finish and get its saved path, `list` them, `set_dir` to pick the folder | see Download contract |
+| `watches` | watch a tab for new messages or a changed value, by `action`: `watch`, `list`, `unwatch` | `watch` returns the `browser-mcp watch --name=<name>` command that reports them, across restarts (see Watch contract) |
+| `list_modes` | enumerate registered modes | |
 
 ### dev plugin
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `multi_screenshot` | Multi-browser / multi-viewport ephemeral screenshot | core primitive; returns error on page load failure (cert, DNS, connection refused) |
-| `element_screenshot` | Element-bbox-cropped ephemeral screenshot | core primitive; returns error on page load failure |
-| `visual_diff` | Pixelmatch two PNGs, optional crop | (contract) compare-tool selection |
-| `compare_screenshot` | Live URL ↔ reference PNG, full-page | (contract) compare-tool selection, mask, coverage |
-| `compare_element` | Live URL ↔ reference PNG, element-cropped | (contract) compare-tool selection, mask, alignment, coverage |
-| `align_elements` | Per-element pixel-shift measurement vs reference PNG; applies CSS transforms to confirm | (contract) align-vs-compare selection |
-| `console_capture` | Capture console messages over a script run | |
+| `compare` | Pixel-compare two sides, `actual` and `expected`, each a PNG or a live page | (contract) compare-tool selection, mask, alignment, coverage |
+| `align_elements` | Per-element pixel-shift measurement of `actual`'s page against `expected`; applies CSS transforms to confirm | (contract) align-vs-compare selection |
+| `page_log` | Console messages, page errors and network requests (`console` and `network` pick which) recorded while the call loads `url` and runs its actions | the listeners attach before the navigation, so a `url` records the whole load |
 | `dom_snapshot` | Full DOM tree as JSON | |
-| `dom_query` | Batched DOM read by selector with typed schema (text/rect/computed/attributes per query) | preferred over raw `evaluate_script` for element discovery |
 | `accessibility_snapshot` | a11y tree + 6 hand-rolled rule asserts | (surface) accessibility_snapshot — NOT a full WCAG audit; also the cheapest discovery tool for clickables-by-role+name |
 | `list_interactive_elements` | Every clickable / typable on the page with role + name + rect + click-ready `selector_hint` | preferred entry point for "what can I click here?" — bundled discovery, one call; a filled password field's `value` reads `"[hidden]"` unless `include_passwords: true` |
 | `hit_test` | Geometric reachability at a point (selector center or x/y): z-ordered hit stack + whether a real tap would land on / forward to a file input | detects overlays / mispositioned inputs (iOS file-picker tap bug); the one such check that works on real iOS |
-| `axe_audit` | Full axe-core WCAG audit (violations + passes + incomplete) | (surface) axe_audit; session-aware |
-| `network_log` | HAR-style network requests over a script run | |
-| `page_metadata` | Title, URL, meta tags | |
+| `axe_audit` | Full axe-core WCAG audit (violations + passes + incomplete) | (surface) axe_audit |
 | `performance_metrics` | LCP, FCP, TTFB | |
-| `computed_styles` | `getComputedStyle()` for selector | |
-| `style_check` | Assert computed CSS properties match expected values; pass a selector + expected map, returns pass/fail with mismatches; optional `tolerance_px` for fuzzy numeric comparison | |
+| `computed_styles` | `getComputedStyle()` for selector; with `expected` (and `tolerance_px`) also asserts computed values and returns pass/fail per property in `check` | |
 | `evaluate_script` | Run JS in page context, return result | **reach for last** — use dedicated tools for click / type / discovery / wait first |
-| `trace_start` / `trace_stop` | Playwright trace zip | |
-| `schema_extract` | JSON-LD / microdata / OG tags | |
+| `trace` | Playwright trace zip; `action: "start"` / `"stop"` | takes `session_id` or `tab_id` |
 
 ### design-compare plugin
 
 | Tool | Purpose | Notes |
 |---|---|---|
-| `design_compare` | CSS-property comparison live ↔ design spec | (contract) compare-tool selection |
-| `design_audit` | `design_compare` + visual diff + cross-reference | (contract) compare-tool selection, hide, coverage, result-file |
+| `design_audit` | CSS-property and layout checks of a live page against a design spec; with `expected` (a design PNG or a live page) also a visual diff cross-referenced to the elements | (contract) compare-tool selection, hide, coverage, result-file |
 
 ### wp plugin
 
-| Tool | Purpose | Notes |
-|---|---|---|
-| `wp` | WordPress admin login + REST helpers | requires `WP_URL` (one site) or `WP_SITES=LOCAL,PROD` with `WP_URL_<NAME>` / `WP_USERNAME_<NAME>` / `WP_PASSWORD_<NAME>` per site; registers `wordpress` (site picked from the call's full `url`, else the first site) and `wordpress:<name>` modes |
+The `wp` plugin registers no tools. It registers modes: `wordpress` (site picked from the call's full `url`, else the first site) and `wordpress:<name>` (one per site), which a page call opts into with `use` when it opens a browser (a one-shot call or `open_session`). It requires `WP_URL` (one site) or `WP_SITES=LOCAL,PROD` with `WP_URL_<NAME>` / `WP_USERNAME_<NAME>` / `WP_PASSWORD_<NAME>` per site.
 
 ### wp-gutenberg plugin
 
+Nine tools, all registered with the `wp-gutenberg_` prefix. Every one takes `session_id`, `tab_id` (works alone), `viewport` (a one-shot browser defaults to 1440x900; with a session it resizes the tab, or every tab of the session) and `keep_session` (keep the one-shot browser, logged in to the site, as a session; fails with `session_id` or `tab_id`). The tools navigate to the post's editor themselves, so they don't take `url`. Without `session_id` and `tab_id` they run in a one-shot browser logged in to the site; a one-shot call that doesn't save (`insert_block` without `save`, `clear_blocks` with `skip_save`, `evaluate`) says the browser closed and the change is gone.
+
 | Tool | Purpose | Notes |
 |---|---|---|
-| `insert_block` | Add a block to current post | depends on `wp`; `inner_blocks` seeds nested children; `save: true` persists; auto-targets the editable post body on `template-locked` FSE posts (pass `root_client_id` to override) |
-| `get_blocks` | Read current post's block tree | |
-| `screenshot_block` | Crop screenshot to block bbox | |
+| `insert_block` | Add a block to current post | depends on `wp`; `inner_blocks` (nodes `{ name, attributes?, inner_blocks? }`) seeds nested children; `save: true` persists; auto-targets the editable post body on `template-locked` FSE posts (pass `root_client_id` to override); returns JSON `{ block, top_level_block_count, saved, … }` |
+| `get_blocks` | Read current post's block tree | snake_case keys: `client_id`, `name`, `attributes`, `is_valid`, `inner_block_count`, `inner_blocks` (with `include_inner`); an empty post returns `[]` |
+| `screenshot_block` | Capture a block in the editor and/or on the frontend; with `expected`, diff the frontend capture | (contract) compare-tool selection |
 | `inspect_toolbar` | Block toolbar state | |
-| `compare_block` | `compare_element` scoped to a block | (contract) compare-tool selection |
 | `evaluate` | JS in editor iframe context | |
 | `check_block` | Validity / breakage check | inserts into the post body (not the locked canvas root) on `template-locked` FSE posts |
 | `publish` | Save + publish current post | |
 | `block_html` | Normalized editor + frontend HTML for structural diff | strips Gutenberg noise; `compare_namespaces` (e.g. `["acme"]`) turns blocks from other namespaces inside the target into `<ignored-block name="…">` on both sides, holding the listed-namespace blocks inside them, and counts them in `ignored_blocks` as `{ name, count }` (frontend counterparts paired by position and tag); generated wrapper ids (editor `block-{clientId}`, the theme's frontend id at the same position) read `generated-id-{n}` on both sides, or the anchor when the block has one, and derived ids (`{id}-heading`) and `aria-*` / `for` / `href="#…"` references follow; `strip_attributes` / `strip_classes` / `strip_css_vars` / `strip_subtrees` for project-specific runtime artifacts; `source: "auto"\|"template"\|"post_content"` resolves the target in the canvas tree or in the parsed post body (auto-detected on block-theme posts); (contract) result-file |
 | `clear_blocks` | Empty the post | clears the post body and leaves the surrounding template intact on `template-locked` FSE posts; returns the number of body blocks removed |
 
-> **Hazard (block-theme posts & `core/post-content` leaf).** In WP 6.5+ block themes, the post editor mounts a canvas template tree where `core/post-content` is a renderer leaf and the post body blocks live in a nested `useEntityBlockEditor("postType","post")` provider — invisible to `wp.data.select("core/block-editor").getBlocks()`. `block_html` defaults to `source: "auto"`: if the canvas tree contains a `core/post-content` leaf, it parses `wp.data.select("core/editor").getEditedPostContent()` instead and resolves the target there. On classic-theme posts auto is a no-op (no leaf → uses canvas tree). Pass `source: "template"` to force the canvas-tree path or `source: "post_content"` to force parsing. In `post_content` mode `client_id` is rejected (parsed blocks have synthetic clientIds); use `block_name`, `block_path`, or `block_index`. The `client_id` field in the response reports the inner-store clientId read off the located `[data-block]` element. This read-side `source` flag is only on `block_html` for now; `get_blocks`, `compare_block`, `screenshot_block`, `inspect_toolbar` haven't been extended pending a consumer ask. (The mutation tools `insert_block` / `check_block` / `clear_blocks` handle the same canvas-tree case automatically — see the next hazard.)
+> **Hazard (block-theme posts & `core/post-content` leaf).** In WP 6.5+ block themes, the post editor mounts a canvas template tree where `core/post-content` is a renderer leaf and the post body blocks live in a nested `useEntityBlockEditor("postType","post")` provider — invisible to `wp.data.select("core/block-editor").getBlocks()`. `block_html` defaults to `source: "auto"`: if the canvas tree contains a `core/post-content` leaf, it parses `wp.data.select("core/editor").getEditedPostContent()` instead and resolves the target there. On classic-theme posts auto is a no-op (no leaf → uses canvas tree). Pass `source: "template"` to force the canvas-tree path or `source: "post_content"` to force parsing. In `post_content` mode `client_id` is rejected (parsed blocks have synthetic clientIds); use `block_name`, `block_path`, or `block_index`. The `client_id` field in the response reports the inner-store clientId read off the located `[data-block]` element. This read-side `source` flag is only on `block_html` for now; `get_blocks`, `screenshot_block`, `inspect_toolbar` haven't been extended pending a consumer ask. (The mutation tools `insert_block` / `check_block` / `clear_blocks` handle the same canvas-tree case automatically — see the next hazard.)
 
 > **Hazard (block-theme posts & canvas-root insertion).** On `template-locked` FSE posts the OUTER `core/block-editor` store top level is the locked template canvas (`core/template-part → main → core/post-content → core/template-part`); dispatching `insertBlock` / `resetBlocks` there is **silently rejected** — the block lands nowhere and never reaches the saved post body, yielding false-negative `check_block` verdicts. The editable post body is the *controlled inner-block list* of the `core/post-content` block, reachable in the SAME store via that block's clientId — `getBlockOrder(pcId)` / `getBlocks(pcId)` / `getBlock(cid)` see it and `insertBlock(block, idx, pcId)` syncs into `getEditedPostContent()` (no nested entity-store dispatch needed; `getBlocks()` with no clientId only walks the serialized template tree, which is why the body looks empty from the top level). So `insert_block` and `check_block` resolve the `core/post-content` clientId and insert there (pass `insert_block`'s `root_client_id` to override); `clear_blocks` empties only that block's inner list, preserving the template. On classic-theme / `post-only` posts there is no `core/post-content` leaf, so all three fall back to top-level insert / `resetBlocks([])` — behaviorally unchanged.
 
-> **Site selection (WP_SITES).** Every `wp-gutenberg` tool takes an optional `site` (a `WP_SITES` name, any case) and drives `${site URL}/wp-admin/post.php?post=${post_id}&action=edit`. Without `site`, it uses the site of the `session_id` page when that page is on a configured site, otherwise the first site. **Detect-and-skip:** when the page is already on that post's editor on the target site, or on a host that isn't a configured site (e.g. an unconfigured staging host you navigated to yourself), the tool skips the navigation. A page on another configured site's editor is moved to the target site.
+> **Site selection (WP_SITES).** Every `wp-gutenberg` tool takes an optional `site` (a `WP_SITES` name, any case) and drives `${site URL}/wp-admin/post.php?post=${post_id}&action=edit`. Without `site`, it uses the site of the session tab's page when that page is on a configured site, otherwise the first site. **Detect-and-skip:** when the page is already on that post's editor on the target site, or on a host that isn't a configured site (e.g. an unconfigured staging host you navigated to yourself), the tool skips the navigation. A page on another configured site's editor is moved to the target site.
 
-> **Write guard.** With `WP_REQUIRE_ALLOW_WRITE_<NAME>=1`, tools that save a post on that site (`publish`, `clear_blocks` without `skip_save`, `check_block`, `insert_block` with `save: true`, and `screenshot_block` / `compare_block` / `block_html` with `save_before_frontend`) fail unless the call passes `allow_write: true`. They fail before opening the editor. Off by default.
-
-### Session / navigation primitives (every plugin)
-
-| Tool | Purpose |
-|---|---|
-| `open_session`, `close_session`, `list_sessions` | persistent context lifecycle |
-| `pause_session`, `resume_session` | snapshot/restore storage state across a close (human-in-loop handover) |
-| `close_browser`, `claim_tab`, `browser_status` | multi-server shared-profile primitives (attach_cdp): force-nuke, take ownership of orphan tabs, introspect coordination state |
-| `set_window` | show the hidden attach_cdp browser window (front, with focus) for the user to log in or answer a prompt, then hide it again (Windows) |
-| `emulate_media` | set the `prefers-reduced-motion`, `prefers-color-scheme`, `forced-colors` and `prefers-contrast` values every tab of a session reports (see Session contract) |
-| `open_tab`, `switch_tab`, `list_tabs`, `close_tab` | tab control inside a session |
-| `navigate`, `go_back`, `go_forward`, `reload` | URL navigation; `navigate` returns actionable diagnostics on page load failures (cert errors, DNS, connection refused, HTTP 5xx) |
-| `click`, `type_text`, `press_key`, `hover`, `scroll`, `drag` | input; `click` returns element metadata (tag, role, href, form action) + navigation result + `force:true` warnings; `click`/`hover`/`drag` aim at the middle of the part ancestors leave visible (`overflow: clip` and `contain: paint` included, which Playwright's own point misses); `click`/`hover` and their `actions` steps take `position` (px from the top-left inside the border) for a part another element doesn't cover |
-| `select_option`, `check`, `uncheck`, `upload_file`, `click_to_upload`, `drop_to_upload` | form control (upload: `upload_file` injects into an `<input>`; `click_to_upload` clicks → file chooser, desktop only; `drop_to_upload` drag-drops onto a dropzone, desktop) |
-| `wait`, `wait_for_selector`, `wait_for_url`, `wait_for_load_state` | sync |
-| `get_text`, `get_attribute`, `get_html`, `get_url` | read |
-| `get_cookies`, `set_cookies`, `clear_cookies` | cookies |
-| `get_storage`, `set_storage`, `clear_storage` | localStorage / sessionStorage |
-| `screenshot` | session-bound screenshot (optional `selector` crop, `full_page`); returns page URL + title |
-| `save_pdf`, `save_html` | output capture |
-| `list_prompts`, `respond_prompt`, `handle_next_dialog` | dialogs, permission requests and HTTP logins wait for the agent: list them, answer one, or pre-answer the next dialog (see Prompt contract) |
-| `wait_for_download`, `list_downloads`, `set_download_dir` | file downloads: wait for one to finish and get its saved path, list them, pick the folder (see Download contract) |
-| `watch_page`, `list_watches`, `unwatch_page` | watch a tab for new messages or a changed value; returns the `browser-mcp watch --name=<name>` command that reports them, across restarts (see Watch contract) |
-| `list_modes` | enumerate registered modes |
+> **Write guard.** With `WP_REQUIRE_ALLOW_WRITE_<NAME>=1`, tools that save a post on that site (`publish`, `clear_blocks` without `skip_save`, `check_block`, `insert_block` with `save: true`, and `screenshot_block` / `block_html` with `save_before_frontend`) fail unless the call passes `allow_write: true`. They fail before opening the editor. Off by default.
 
 ## Cross-cutting concepts {#cross-cutting}
 
+### Page fields {#page-fields}
+
+Every tool that works on a page (the core page tools, every dev tool, `design_audit`, the `wp-gutenberg` tools and the tools of the `custom` plugin) picks its page with the same fields:
+
+| Field | Meaning |
+|---|---|
+| `url` | Without `session_id` or `tab_id`: open a one-shot browser at this URL. With one: navigate that tab here first; the result adds a note ("Navigated tab X of session S from A to B"). |
+| `session_id` | Use this session's active tab. |
+| `tab_id` | Use this tab. Tab ids (`tab7`) are unique across all sessions of a server, so `tab_id` works without `session_id`. Read the first tab's id from `open_session`'s `active_tab_id`, any session's from `tabs[]`. |
+| `viewport` | One-shot: the page size (default 1440x900). With `tab_id`: resize that tab. With only `session_id`: resize every tab of the session and the tabs it opens later. The size stays for later calls. |
+| `actions`, `wait_for_network_idle`, `delay` | Steps after the page loads (§ Action contract), whether to wait for the network to go idle after loading `url` (default true), extra ms after the actions. |
+| `browser`, `init_script`, `keep_session`, `use_browser_stack`, `browser_stack_*`, `has_touch`, `use` | Only when the call opens a browser. With `session_id` or `tab_id` they are an error that names `open_session`, and nothing runs. |
+
+- **One-shot browsers.** Every tool works with `url` alone, interaction tools included. The browser closes when the call ends, and a call whose changes are lost with it (a click, a typed value) says so in a note. `keep_session: true` keeps the browser open as a session and returns its `session_id` and `tab_id` (counts toward `BROWSER_MCP_MAX_SESSIONS`). A one-shot call on a site where an open session already has a tab adds a note naming that session and tab, since the one-shot browser has none of its cookies.
+- **Closed sessions.** A call on a closed session or tab fails with when and why it closed (`close_session`, `idle_ttl_ms`, `wall_ttl_ms`, the browser closed or crashed, the tab closed), not "not found".
+- **Selectors** take the full syntax everywhere (CSS, `role=`, `text=`, ` >>> ` into iframes). The exceptions read the page with their own script and are CSS only: `watches` (`selector`, `logged_in_selector`) and `axe_audit`'s `include` / `exclude`. A selector that matches several elements acts on the first, and the result reports `match_count`.
+- **Notes.** The main result is always `content[0]`. Warnings and notes (a capture taken while content was still animating, a navigation, a resized tab, a one-shot browser closing, a session already open on the same site) follow it as separate text parts. Read `content[0]` for the result, not the last part.
+- **Names.** Every parameter and result key is snake_case. A camelCase argument at the top level of a call (`fullPage`) is mapped to its snake_case name; keys nested inside objects (`actual`, `expected`, `elements[]`, `cookies[]`, `inner_blocks[]`) aren't, and unknown names are an error.
+- **Comparison sides** (`actual`, `expected`) carry these fields themselves, plus `image` and the capture fields (§ Compare-tool selection).
+
 ### Coordinate spaces {#coordinate-spaces}
 
-browser-mcp deals exclusively in **HTML viewport pixels** at every API boundary:
+Every position a tool takes or returns is in **page pixels**: measured from the page's top-left corner, not the window, so it doesn't depend on the scroll position.
 
-- `getBoundingClientRect()` — what the tool internally calls — returns viewport-relative coordinates, post-transform.
-- The reference PNG passed to `compare_element` / `compare_screenshot` is treated as image-pixel space, which is 1:1 with HTML viewport when the screenshot was captured at the same dimensions (the tool defaults `viewport` to the reference image's dimensions to enforce this).
-- `ignoreRegions[].x/y/width/height` — image-pixel coords.
-- `alignOn.referenceRect` — image-pixel coords.
-- `coverageManifest` — names and counts only; no coordinates.
+- `start_x` / `start_y` / `end_x` / `end_y` clips on `screenshot` and on every comparison side are page px.
+- `screenshot` and live comparison sides report `page_x` / `page_y`: where the image's top-left pixel sits on the page. A window capture's is the scroll position; a full-page capture's is 0, 0. A captured image is 1:1 with page px.
+- `design_audit` reports `elements[].bounding_box` in page px. `align_elements` reports `elements[].bbox`, and every comparison reports `diff_areas`, in **image px** (the captured image's own pixels; subtract `page_x` / `page_y` from a page coordinate to get there).
+- `ignore_regions[].x/y/width/height` and `anchor.actual_rect` / `anchor.expected_rect` are image px (`ignore_regions` in `actual`'s image).
+- `coverage_manifest`: names and counts only; no coordinates.
+- The reads of live geometry are page px too: `dom_query`'s `rect` and `list_interactive_elements`' `rect` (elements inside iframes included), and `hit_test`'s `x` / `y` and `point`. `hit_test` scrolls a point outside the window into view before probing it, and says so in a note.
 
-> **Conversion rule** (mirrors `../figexport/llms-full.txt#coordinate-spaces`): values from non-viewport sources carry their own coordinate frame; conversion to HTML viewport is the consumer's responsibility, not auto-resolved by browser-mcp.
+> **Conversion rule** (mirrors `../figexport/llms-full.txt#coordinate-spaces`): values from non-page sources carry their own coordinate frame; conversion to page / image px is the consumer's responsibility, not auto-resolved by browser-mcp.
 
-Non-viewport frames (canvas-relative, node-relative, layout-tree exports) come from upstream design tooling and live in distinct coordinate spaces. browser-mcp **never** auto-resolves between frames. Values supplied to a viewport-pixel field (`ignoreRegions`, `alignOn.referenceRect`, anything constructed from a `getBoundingClientRect`-equivalent on the live page) must already be in HTML viewport / image-pixel coords. Values pasted from a non-viewport frame will silently absorb the conversion offset into computed deltas and downstream comparisons drift — see § Diagnosis › Coordinate frame mismatch for the consumer-side fix recipe.
+Non-page frames (canvas-relative, node-relative, layout-tree exports) come from upstream design tooling and live in distinct coordinate spaces. browser-mcp **never** auto-resolves between frames. Values supplied to a page- or image-pixel field (`ignore_regions`, `anchor.*_rect`, clip fields) must already be in page / image px. Values pasted from a non-page frame will silently absorb the conversion offset and downstream comparisons drift — see § Diagnosis › Coordinate frame mismatch for the consumer-side fix recipe.
 
-The full multi-frame treatment (canvas, node-relative, viewport, and conversion math between them) lives at `../figexport/llms-full.txt#coordinate-spaces` — figexport is the authoritative source on the upstream side, since that's where non-viewport frames originate.
+The full multi-frame treatment (canvas, node-relative, viewport, and conversion math between them) lives at `../figexport/llms-full.txt#coordinate-spaces` — figexport is the authoritative source on the upstream side, since that's where non-page frames originate.
 
 ### Compare-tool selection {#compare-tool-selection}
 
-When sources of truth disagree about which compare tool to use, the precedence is:
+Four tools compare two images or measure the shift between them: `compare`, `align_elements`, `design_audit` and `wp-gutenberg_screenshot_block`. All name their two sides `actual` (what you check) and `expected` (what it should match). Each side is one of:
 
-| Goal | Primary | Secondary | Tertiary | Notes |
-|---|---|---|---|---|
-| Live block ↔ design reference, with property checks | `design_audit` | `design_compare` + `compare_element` separately | `compare_screenshot` | `design_audit` runs both phases and cross-references clusters to elements |
-| Live element ↔ static reference image | `compare_element` | `compare_screenshot` with `ignoreRegions` | `visual_diff` after manual capture | `compare_element` anchors on selector bbox; full-page only when bbox routing fails |
-| Two static PNGs, no live page | `visual_diff` | — | — | no browser launched |
-| Single CSS-property check, no visual diff needed | `design_compare` | `computed_styles` + manual assert | — | `design_compare` evaluates a whole element list; `computed_styles` is one-shot |
-| "How far off is this element from the reference, in pixels?" | `align_elements` | `compare_element` clusters + manual measurement | — | `align_elements` answers with a (dx, dy); `compare_element` answers with a percent + cluster bboxes |
-| DOM-reported geometry is suspect (transforms, sub-pixel layout, dynamic positioning) | `align_elements` | — | — | `align_elements` only uses bbox to seed a search; the answer is grounded in pixels |
+- `{ image }`: a PNG path. No browser opens for it.
+- A live page: `url` (a one-shot browser), `session_id` or `tab_id`, with the page fields (§ Page fields) and what to capture: the window (default), `selector` (first match; `match_count` reports how many matched) with `padding` (a number for every side, or `{ top, right, bottom, left }`; negative values shrink the box), a page clip (`start_x`, `start_y`, `end_x`, `end_y`), or `full_page`. The mask fields (§ Mask contract) sit on a live side.
 
-**Score conventions differ.** This is the most common cross-tool misread:
+So a comparison can be a design against a page, staging against production, a static build against the CMS, or two screenshots. Two live sides load at the same time; both on the same tab is an error. A one-shot side that captures the window takes the other side's image size as its page size when that side is a PNG (otherwise 1440x900), so the two line up.
 
-- `compare_element`, `compare_screenshot`, `visual_diff` report **`Diff: N.NN%`** (lower = better) plus `Match: YES/NO` against `maxDiffPercent` (default 5%).
-- `design_audit` reports **`visualScore`** computed as `1 - diffPercentage/100`, range `[0, 1]`, 4 decimals (higher = better).
-- `pixelmatch` threshold knob: `precise` (0.1, default for `compare_*`) or `design` (0.3, default for `design_audit`). The threshold is per-pixel sensitivity, not the score.
+The images line up at their top-left corners. Pixels only one image has count as mismatched, so a size difference never fails and is never cropped away: a capture that misses part of the design scores worse. `total_pixels` counts the pixels of both images together, and `size_difference` explains the count.
+
+Pick by the goal:
+
+| Goal | Primary | Secondary | Notes |
+|---|---|---|---|
+| Live block ↔ design reference, with property checks | `design_audit` with `expected` | `computed_styles` with `expected` + `compare`, separately | `design_audit` runs both phases and cross-references diff areas to elements |
+| Live element or page ↔ static reference image | `compare` (`actual: { url, selector }`, `expected: { image }`) | `design_audit` with `expected` | `crop_to_other_side` when the image is a capture of the whole page |
+| Two environments, or a static build and the CMS | `compare` with two live sides | — | both pages load at once; give each its own `viewport` |
+| Two static PNGs, no live page | `compare` with two images | — | no browser launched |
+| A Gutenberg block's frontend ↔ design reference | `wp-gutenberg_screenshot_block` with `expected` | `compare` with the page's URL and a `selector` | the tool saves the post, finds the block on the frontend and diffs it |
+| Single CSS-property check, no visual diff needed | `design_audit` without `expected` | `computed_styles` with `expected` | `design_audit` evaluates a whole element list; `computed_styles` is one element |
+| "How far off is this element from the reference, in pixels?" | `align_elements` | `compare` diff areas + manual measurement | `align_elements` answers with a (dx, dy); `compare` answers with a percent + diff area boxes |
+| DOM-reported geometry is suspect (transforms, sub-pixel layout, dynamic positioning) | `align_elements` | — | `align_elements` only uses bbox to seed a search; the answer is grounded in pixels |
+
+**One result convention.** Every tool that diffs two images returns the same fields, so scores read the same across tools:
+
+- `match` (diff within `max_diff_percent`, default 5), `score` (0 to 1, higher is better), `diff_percent` (lower is better), `mismatched_pixels`, `total_pixels`, `max_diff_percent`, `mode`, `threshold`, `size_difference` when the sizes differ, `transparency` when an image had translucent pixels, `diff_image` and `diff_preview` (left out with `summary_only`), `diff_areas` (largest first). In `design_audit` they sit under `visual`.
+- The diff options are the same everywhere: `mode` (`"design"` by default, per-pixel threshold 0.3, tolerates anti-aliasing and font rendering differences; `"precise"`, 0.1, for two captures of the same build), `threshold` (overrides `mode`), `max_diff_percent`, `background`, `ignore_regions`, `summary_only`, `clusters_top_n` (default 5).
+- `mode` is a per-pixel sensitivity, not the score. A score of 0.95 and a `diff_percent` of 5 are the same number.
 
 ### Transparency contract {#transparency-contract}
 
-`visual_diff`, `compare_screenshot`, `compare_element`, `align_elements`, `compare_block` and `design_audit` make both images opaque before pixelmatch runs, because pixelmatch itself blends any translucent pixel over white.
+`compare`, `align_elements`, `design_audit` and `screenshot_block` (with `expected`) make both images opaque before pixelmatch runs, because pixelmatch itself blends any translucent pixel over white.
 
 - Default: a translucent pixel is composited over the other image's pixel at the same position. A pixel translucent in both images is composited over white.
 - `background: "#rrggbb"` (or `"#rgb"`) — composites the translucent pixels of both images over that color instead.
-- The result has one `Transparency:` line per image that had translucent pixels, with the pixel count, the alpha range and the backdrop used. `compare_block` returns the same numbers in a `transparency` field, and `design_audit` in `summary.transparency`, where `a` is the live capture and `b` the reference.
+- The result has a `transparency` field: one sentence per image (`actual`, `expected`) that had translucent pixels, with the pixel count, the alpha range and the backdrop used. In `design_audit` it is `visual.transparency`.
 
-> **Hazard (transparent reference always matches):** with the default backdrop, a fully transparent reference pixel takes the live pixel's color, so that pixel can't mismatch. A design export with a transparent backdrop says nothing about what is behind it. Pass `background` with the design's backdrop color when the translucent area has to be checked, and read the `Transparency:` line before trusting a low diff. In `compare_element` with `alignTo`/`alignOn`, the part of the crop that falls outside the reference image is also alpha 0 and is counted the same way.
+> **Hazard (transparent reference always matches):** with the default backdrop, a fully transparent reference pixel takes the live pixel's color, so that pixel can't mismatch. A design export with a transparent backdrop says nothing about what is behind it. Pass `background` with the design's backdrop color when the translucent area has to be checked, and read `transparency` before trusting a low diff.
 
 ### Mask contract {#mask-contract}
 
-`compare_element` and `compare_screenshot` accept pixelmatch-time mask flags:
+`compare`, `align_elements` and `design_audit` accept pixelmatch-time masks. They sit on a live side (`actual` or `expected`), are read from that page, and apply to **both** images at the same image position once they line up:
 
-- `ignoreImages` / `ignoreBackgrounds` — by element kind. img tags / `background-image` rules.
-- `ignoreAllImages` — `ignoreImages + ignoreBackgrounds`.
-- `ignoreText` — every text-line bbox via TreeWalker + Range.getClientRects.
-- `ignoreElements: [{selector, mode}]` — by selector; `mode` is `"invisible"` (alpha 0) or `"position-only"` (gray fill, position still verified).
-- `ignoreRegions: [{x, y, width, height, mode?, reason?}]` — manual rects.
+- `ignore_images` / `ignore_backgrounds`: by element kind. img tags / `background-image` rules.
+- `ignore_all_images`: `ignore_images + ignore_backgrounds`.
+- `ignore_text`: every text-line bbox.
+- `ignore_elements: [{selector, mode}]`: by selector, every match; `mode` is `"invisible"` (excluded from the diff) or `"position-only"` (painted one solid color, so position and size are still compared).
+- `ignore_regions: [{x, y, width, height, mode?, reason?}]`: manual rects in image px, a top-level diff option. `mode` defaults to `"invisible"`.
 
-Mask bboxes from selectors are **re-collected on every call** at the moment between screenshot capture and the post-screenshot evaluate. They follow the live element's current position. Manual `ignoreRegions` rects are static and do not.
+`screenshot_block` takes the masks on its `expected` side and `ignore_regions`.
 
-> **Hazard (race on animation):** the screenshot via Playwright's `page.screenshot()` and the bbox query via a subsequent `page.evaluate()` are two sequential awaits with no synchronization barrier. An element animating between them desyncs the mask from the screenshot. Mitigation: inject a freeze stylesheet via `actions: [{action: "evaluate", script: "document.head.appendChild(...)"}]` (browser-mcp has no `freezeAnimations` flag on `compare_element`/`compare_screenshot`; `design_audit` does), or use `delay` past the longest in-flight transition, or double-capture and verify ≥ 0.99 inter-screenshot diff.
+Mask boxes from selectors are **re-collected on every call**, right after the side's capture. They follow the live element's current position. Manual `ignore_regions` rects are static and do not.
 
-> **Hazard (mask coverage trap):** masks that obscure most of the comparison region produce trivially-high match scores — when both crops have matching gray fills, pixelmatch reports near-zero diff regardless of underlying layout. The combination `ignoreAllImages: true` + `ignoreText: true` on a content-heavy block is the canonical case (most visible content masked, only wrapper background remains). The tool reports `Mask coverage: N.N%` and emits a warning when coverage > 60% with both flags active. Full symptom-and-fix at § Diagnosis › Mask coverage trap.
+> **Hazard (race on animation):** the capture and the mask query are two sequential awaits with no synchronization barrier. An element animating between them desyncs the mask from the screenshot. Captures wait for content to settle first, and a note after the result says when it didn't. Mitigation: `design_audit`'s `freeze_animations: true`; elsewhere inject a freeze stylesheet via `actions: [{action: "evaluate", script: "document.head.appendChild(...)"}]`, or use `delay` past the longest in-flight transition, or capture twice and verify the two captures match.
+
+> **Hazard (mask coverage trap):** masks that obscure most of the comparison region produce trivially-high match scores — when both images have matching gray fills, pixelmatch reports near-zero diff regardless of underlying layout. The combination `ignore_all_images: true` + `ignore_text: true` on a content-heavy block is the canonical case (most visible content masked, only wrapper background remains). The result's `mask.coverage_percent` shows the share of the image the masks cover. `compare` adds a note when coverage is over 50%, and a sharper one when it's over 60% with both flags active. Full symptom-and-fix at § Diagnosis › Mask coverage trap.
 
 ### Hide contract (design_audit only) {#hide-contract}
 
-`design_audit` accepts:
+`design_audit` also accepts, with `expected`:
 
-- `hideSelectors: [selector]` — applies `visibility: hidden` BEFORE screenshot. Pixels are absent from the PNG entirely. `hiddenArea` reported as % of root area.
-- `knownExclusions: [selector]` — post-hoc cluster classification, not masking. Diff clusters overlapping these elements get `status: "excluded"` instead of `"unexplained"`. No effect on the screenshot itself.
+- `hide_selectors: [selector]`: every match gets `visibility: hidden` on the actual page BEFORE the capture, so the pixels are absent from the PNG entirely. They are shown again when the call ends. `visual.hidden_area_percent` reports their area as % of the captured area (a naive sum; overlapping selectors over-count).
+- `known_exclusions: [selector]`: post-hoc diff-area classification, not masking. Diff areas overlapping any match of these selectors get `status: "excluded"` instead of `"unexplained"`. No effect on the capture itself.
 
-**`design_audit` does NOT support the `compare_element` mask API.** No `ignoreElements`, `ignoreAllImages`, `ignoreText`, or `ignoreRegions`. The analogue is `hideSelectors`, with a different mechanism (pre-screenshot suppression) and a different gate (`hiddenArea > 25%` hard-fail).
+`hide_selectors` is the pre-capture suppression route; the mask fields (§ Mask contract) are the pixelmatch-time route, and both work in `design_audit`. Neither `hide_selectors` nor `known_exclusions` exists on `compare`.
 
 ### Alignment contract {#alignment-contract}
 
-`compare_element` accepts two mutually-exclusive alignment modes for shifting the reference crop to match the live element:
+`compare` accepts two mutually-exclusive ways to place `expected` on `actual` when the two images frame the page differently:
 
-- `alignTo: "top" | "center"` — element-relative. Shifts the reference so the element's bbox lands at top-left or center.
-- `alignOn: {referenceRect, frontendSelector, mode?}` — anchor-pair. Shifts the reference so a named anchor in both sides aligns.
+- `align: "top-left" | "center"`: the images' top-left corners line up (default), or their centers.
+- `anchor: {actual_selector | actual_rect, expected_selector | expected_rect, mode?}`: anchor pair. Places `expected` so a box on each side lines up: `mode` `"top-left"` (default) lines up the boxes' top-left corners, `"center"` their centers. A `*_selector` needs that side to be a live page (its first match is used); a `*_rect` is a box in that side's image px and works on images too.
 
-Both compute `deltaX` / `deltaY` and apply that to the reference crop origin. `alignOn` warns when the delta exceeds 100px.
+Both compute an offset for `expected`. The result reports it as `expected_offset`, and `diff_origin` where the diff image's top-left sits on `actual`'s image when `expected` hangs over the top or left. Pixels outside the overlap count as mismatched. `anchor` adds a note when the offset exceeds 100px.
 
-> **Hazard (coordinate frame mismatch):** `alignOn.referenceRect` is consumed as image-pixel coords (HTML viewport, 1:1 with the reference PNG). Values supplied from a different frame (e.g. canvas-relative bboxes from a Figma file) absorb their conversion offset into `deltaX`/`deltaY`, and the comparison silently drifts. The 100px warning catches gross cases but not subtle ones. Full symptom-and-fix at § Diagnosis › Coordinate frame mismatch.
+> **Hazard (coordinate frame mismatch):** `anchor.*_rect` is consumed as image px. Values supplied from a different frame (e.g. canvas-relative bboxes from a Figma file) absorb their conversion offset into the offset, and the comparison silently drifts. The 100px note catches gross cases but not subtle ones. Full symptom-and-fix at § Diagnosis › Coordinate frame mismatch.
 
 ### Align-vs-compare selection {#align-vs-compare-selection}
 
-`compare_element` (and friends) and `align_elements` look superficially related but answer different questions. Pick by the question shape, not by the artifact you have in hand:
+`compare` and `align_elements` look superficially related but answer different questions. Pick by the question shape, not by the artifact you have in hand:
 
 | Question | Tool | Output shape |
 |---|---|---|
-| "Does the live page match the reference, and where doesn't it?" | `compare_element` / `compare_screenshot` / `design_audit` | `Diff: N.NN%` + `Match: YES/NO` + cluster bboxes |
+| "Does the live page match the reference, and where doesn't it?" | `compare` / `design_audit` / `screenshot_block` | `match` + `diff_percent` + `diff_areas` |
 | "By how many pixels is each element shifted from the reference?" | `align_elements` | per-element `delta: {x, y}` + `improvement` + classification |
 | "Is the misalignment a global shift, or per-element drift?" | `align_elements` | groups elements with similar deltas; commits at LCA as `rigid-with-parent` |
-| "Two static PNGs, no live page" | `visual_diff` | `Diff: N.NN%` |
+| "Two static PNGs, no live page" | `compare` | `diff_percent` |
 
-**Mechanism difference.** `compare_element`'s `alignTo`/`alignOn` shifts the *reference crop* before scoring (a one-shot offset to the comparison frame). `align_elements` finds a per-element shift via SAD template-matching of the *live* element's pixels against a search window in the reference, then applies CSS `transform: translate(dx, dy)` on the live page so the recovered alignment is visually confirmable. The `compare_element` deltas are inputs you provide; the `align_elements` deltas are outputs the tool computes.
+**Mechanism difference.** `compare`'s `align` / `anchor` shifts where *expected* lands on actual before scoring (one offset for the whole comparison, which you provide or derive from two anchors). `align_elements` finds a per-element shift via SAD template-matching of the *live* element's pixels against a search window in `expected`, then applies CSS `transform: translate(dx, dy)` on the live page so the recovered alignment is visually confirmable. The `compare` offsets are inputs; the `align_elements` deltas are outputs the tool computes.
 
-**Trust boundary.** `align_elements` deliberately downplays DOM-reported coordinates. `getBoundingClientRect()` only seeds the search center — the chosen delta is grounded in pixel SAD. Use this when computed-style or `getBoundingClientRect()` numbers are suspect (CSS transforms in the ancestry chain, sub-pixel layout, dynamic positioning libraries, content-visibility quirks). When DOM coordinates are trustworthy, `compare_element` with `alignTo` is faster.
+**Trust boundary.** `align_elements` deliberately downplays DOM-reported coordinates. `getBoundingClientRect()` only seeds the search center — the chosen delta is grounded in pixel SAD. Use this when computed-style or `getBoundingClientRect()` numbers are suspect (CSS transforms in the ancestry chain, sub-pixel layout, dynamic positioning libraries, content-visibility quirks). When DOM coordinates are trustworthy, `compare` with `anchor` is faster.
 
 ### Coverage contract {#coverage-contract}
 
-Both `compare_element`/`compare_screenshot` and `design_audit` surface coverage metrics, but with different semantics:
+`compare` / `align_elements` / `screenshot_block` and `design_audit` surface coverage metrics, with different semantics:
 
-- `compare_element` / `compare_screenshot`: **`Mask coverage: N.N%`** — % of the comparison region (cropW × cropH for `compare_element`, full pageImg for `compare_screenshot`) covered by the union of mask regions, dedup-merged via bitmap. 1 decimal precision.
-- `design_audit`: **`hiddenArea`** — % of `rootSelector`'s area covered by `hideSelectors` matches, naive sum (no dedup; overlapping selectors over-count). 1 decimal precision.
-- `design_audit.coverageManifest`: takes `nodeNames: string[]` and `propertyCounts: {[name]: number}` (typically from figexport's `resolve_styles _meta`); reports per-element coverage stats and unmapped node count. Additional fields produced by upstream tooling (e.g. figexport's `propertyHashes`) are accepted and ignored — browser-mcp does not currently consume them. If a future enforcement check is added, it will be a non-breaking schema extension; producers can pass extras safely today.
+- `mask.coverage_percent` (`compare`, `align_elements`, `screenshot_block`, and `design_audit` as `visual.mask`): % of the compared area covered by the union of mask regions, dedup-merged via bitmap. `mask.regions` counts the regions.
+- `design_audit`: **`visual.hidden_area_percent`**, the % of the captured area covered by `hide_selectors` matches, naive sum (no dedup; overlapping selectors over-count). Present only with `hide_selectors`.
+- `design_audit.coverage_manifest`: takes `node_names: string[]` and `property_counts: {[name]: number}` (typically from figexport's `resolve_styles _meta`) and nothing else; any other key is an error. The result's `coverage` has `element_coverage` and `property_coverage` (`tested`, `total`, `percentage`), `unmapped_nodes` (`name`, `property_count`) and `per_element` (`name`, `tested_properties`, `manifest_count`).
 
-Both metrics are percentages, both 1 decimal. Tool-emitted warnings: `maskCoverage > 50%` (generic), `maskCoverage > 60%` with both broad flags (mask-coverage trap fingerprint). `hiddenArea` has no per-call warning; consumers gate it externally.
+Both metrics are percentages. `compare` adds notes at mask coverage over 50% (generic) and over 60% with both broad flags (mask-coverage trap fingerprint). `hidden_area_percent` has no per-call note; consumers gate it externally.
 
 ### Result-file contract {#result-file-contract}
 
-`block_html` and `design_audit` accept `result_path`. With it, the tool writes its result to that file and returns one text line instead: `Result written to <absolute path> (<bytes> bytes, sha256 <hex>). <summary>`.
+These tools accept `result_path`: `page_log`, `dom_snapshot`, `accessibility_snapshot`, `axe_audit`, `compare`, `align_elements`, `computed_styles`, `evaluate_script`, `list_interactive_elements`, `design_audit`, `wp-gutenberg_check_block` and `wp-gutenberg_block_html`. With it, the tool writes its result to that file and returns one text line instead: `Result written to <absolute path> (<bytes> bytes, sha256 <hex>). <summary> The file has <n> notes after the result.` The last sentence appears only when the result has notes, so a caller knows to read them from the file.
 
-- The file holds exactly the text the tool returns inline without `result_path`. Several text parts are joined with `\n`; a single-part result (`block_html`, `design_audit` without action messages) is byte-identical to the inline text, so it parses as the same JSON and its sha256 equals the sha256 of the inline text.
-- Relative paths resolve under `BROWSER_MCP_OUTPUT_DIR` (default `.browser`); absolute paths are used as given; an existing file is overwritten.
+- The file holds exactly the text the tool returns inline without `result_path`. Several text parts (the JSON, then any notes) are joined with `\n`; a single-part result is byte-identical to the inline text, so it parses as the same JSON and its sha256 equals the sha256 of the inline text.
+- Relative paths resolve against the server's working directory; absolute paths are used as given; an existing file is overwritten.
 - Errors (`isError`) stay inline and write no file. Image parts stay inline after the line.
-- The summary is tool-specific. `design_audit`: element and property match counts, layout checks, visual score and match, cluster counts, size mismatch, diff image path, action stop, assertion counts. `block_html`: block name, source, editor and frontend lengths, frontend selector, whether the two normalized strings are identical (raw equality, before any consumer-side exclusions).
+- The summary is tool-specific. `design_audit`: element and property match counts, layout checks, visual score and match, diff area counts, size difference and diff image path. `compare`: `Diff X% (N of M px), match`. `block_html`: block name, source, editor and frontend lengths, frontend selector, whether the two normalized strings are identical (raw equality, before any consumer-side exclusions).
 - Other tools don't take the param (it's dropped by their schema); the CLI applies it to any tool.
 
 ### Action contract {#action-contract}
 
-`compare_element`, `compare_screenshot`, `design_audit`, and `multi_screenshot` accept `actions: [...]` arrays that run before the capture. Each step is `{action, ...fields}`. Action types:
+Every page tool accepts `actions: [...]`, steps that run on the page after it loads. On `compare`, `align_elements` and `design_audit` each live side has its own `actions`, run before that side's capture. Each step is `{action, ...fields}`. Action types:
 
-- `click`, `hover`, `type`, `select`, `scroll_to`, `wait_for_selector`, `wait`, `evaluate`, `assert_visible`, `assert_hidden`, `assert_text`, `assert_attribute`, `assert_count`, plus plugin actions such as `gutenberg_insert`.
+- `click`, `hover`, `type`, `select`, `scroll_to`, `wait_for_selector`, `wait`, `evaluate`, `assert_visible`, `assert_hidden`, `assert_text`, `assert_attribute`, `assert_count`, plus plugin actions such as `gutenberg_insert`. (`wait_for_selector` is the step's name inside `actions`; the tool is `wait` with `selector`.)
 - A core step with a missing or wrong-type field (e.g. `click` without `selector`) is rejected before the tool runs; plugin steps are checked by their handler when they run.
 
-Assertions inside `actions` produce `assertions` output messages but don't fail the call by themselves. The `evaluate` action is the workaround route for animation-freezing on tools that lack `freezeAnimations` — pass a `<style>` injection that pauses animations and disables transitions.
+Assertions inside `actions` produce `assertions` notes after the result but don't fail the call by themselves. The `evaluate` action is the workaround route for animation-freezing on tools that lack `freeze_animations` — pass a `<style>` injection that pauses animations and disables transitions.
 
 ### Session contract {#session-contract}
 
-- `open_session({ browser, viewport, ... })` returns `session_id`. The session keeps a Playwright `BrowserContext` alive across calls. Optional `headless`, `record_video`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors` for non-default browser modes (see hazard below for `attach_cdp`); `download_dir` for where downloads go (see Download contract); `useBrowserStack` + `browserStackOs` / `browserStackOsVersion` / `browserStackDevice` for a persistent BrowserStack session (see BrowserStack contract). `ignore_https_errors: true` accepts self-signed / expired / invalid TLS certificates without showing a browser error page — use for local dev servers with self-signed certs.
-- `emulate_media({ session_id, reduced_motion?, color_scheme?, forced_colors?, contrast? })` sets the user preferences the session's tabs report to CSS media queries and `matchMedia`, on every tab including ones opened later, until the session closes; it returns the session's settings. `open_session` takes the same four options and applies them before the first page loads; `pause_session` keeps them. An omitted feature keeps its setting; `null` goes back to the default (light / no-preference / none, or the browser's own setting with `attach_cdp`). A popup gets the settings right after it opens, and a script that read `matchMedia` while loading sees a change only after a reload. A tab with a dialog waiting gets them once it's answered; the result lists it in `applies_after_dialog`. Closing an `attach_cdp` session stops the emulation on tabs that stay open. No `print` media type: Chromium drops it on navigation in browser-mcp's sessions; use `save_pdf`.
-- `open_session({ init_script })` takes a string of JavaScript and runs it in every document of the session, before any of the page's own scripts (`<head>` ones included): on each `navigate`, `reload` and link, in every iframe (cross-origin too), in popups and in `open_tab` tabs, in Chromium, Firefox and WebKit. It runs in the page's own world, so what it sets on `window` (e.g. a log of `addEventListener` calls from a wrapped `EventTarget.prototype.addEventListener`) is readable by `evaluate_script({ session_id })` until the page reloads or navigates, where it runs again on a fresh `window`. It can't be changed after the session opens; `pause_session` keeps it. A script that doesn't parse is refused before the browser opens; one that throws leaves the page loading normally and shows up only as a page error (see `console_capture`). With `attach_cdp` it runs only in this session's tabs (the profile's context is shared), a popup or a `claim_tab` tab gets it from its next navigation, and closing the session removes it from tabs that stay open. The one-shot `evaluate_script` takes it too, but not with `session_id`.
-- **Session-aware surfaces** accept optional `session_id` + `tab_id`. Without `session_id`, those tools spin an ephemeral context per call. Core primitives without a `url` param (interaction, reads, waits, `reload`, `save_pdf`, `save_html`) require `session_id`.
+- `open_session({ browser, viewport, ... })` returns `session_id`, `active_tab_id` (the first tab's id), `viewport` and `tabs[]` (each with its own `viewport`). The session keeps a Playwright `BrowserContext` alive across calls. Optional `headless`, `record_video`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors` for non-default browser modes (see hazard below for `attach_cdp`); `download_dir` for where downloads go (see Download contract); `use_browser_stack` + `browser_stack_os` / `browser_stack_os_version` / `browser_stack_device` for a persistent BrowserStack session (see BrowserStack contract); `snapshot` to reopen a session saved by `close_session({ save: true })` (see Snapshot contract); `use` to start logged in through a plugin mode. `ignore_https_errors: true` accepts self-signed / expired / invalid TLS certificates without showing a browser error page — use for local dev servers with self-signed certs.
+- `emulate_media({ session_id, reduced_motion?, color_scheme?, forced_colors?, contrast? })` sets the user preferences the session's tabs report to CSS media queries and `matchMedia`, on every tab including ones opened later, until the session closes; it returns the session's settings. `open_session` takes the same four options and applies them before the first page loads; the `close_session` snapshot keeps them. An omitted feature keeps its setting; `null` goes back to the default (light / no-preference / none, or the browser's own setting with `attach_cdp`). A popup gets the settings right after it opens, and a script that read `matchMedia` while loading sees a change only after a reload. A tab with a dialog waiting gets them once it's answered; the result lists it in `applies_after_dialog`. Closing an `attach_cdp` session stops the emulation on tabs that stay open. No `print` media type: Chromium drops it on navigation in browser-mcp's sessions; use `save_page` with `format: "pdf"`.
+- `open_session({ init_script })` takes a string of JavaScript and runs it in every document of the session, before any of the page's own scripts (`<head>` ones included): on each `navigate`, reload and link, in every iframe (cross-origin too), in popups and in tabs opened with `tabs`, in Chromium, Firefox and WebKit. It runs in the page's own world, so what it sets on `window` (e.g. a log of `addEventListener` calls from a wrapped `EventTarget.prototype.addEventListener`) is readable by `evaluate_script({ session_id })` until the page reloads or navigates, where it runs again on a fresh `window`. It can't be changed after the session opens; the `close_session` snapshot keeps it. A script that doesn't parse is refused before the browser opens; one that throws leaves the page loading normally and shows up only as a page error (see `page_log`). With `attach_cdp` it runs only in this session's tabs (the profile's context is shared), a popup or a claimed tab gets it from its next navigation, and closing the session removes it from tabs that stay open. A call that opens a one-shot browser takes `init_script` too; with `session_id` or `tab_id` it is an error naming `open_session`.
+- **Every page tool takes `session_id` or `tab_id`** (§ Page fields). The session-level tools `cookies`, `storage`, `downloads`, `list_prompts`, `respond_prompt`, `watches` (`watch`) and `trace` take `session_id` or a `tab_id` of that session; `tabs` needs `session_id` for `open` and `claim` and takes `tab_id` alone for the other actions; `close_session`, `emulate_media` and `set_window` take `session_id` only. `compare`, `align_elements` and `design_audit` take the page fields on each side. The `wp-gutenberg` tools take them too and navigate to the post's editor themselves.
 - `close_session({ session_id })` releases the context; `list_sessions()` enumerates active ones.
 
-**Which surfaces accept `session_id`:**
-- **Core primitives** (input/read/cookies/storage/screenshot/wait/navigate, etc.): `navigate` takes the shared `targetField` fragment (session or ephemeral); the rest are session-only.
-- **`dev` plugin:** `dom_query`, `evaluate_script`, `axe_audit`, `trace_start`, `trace_stop`, `accessibility_snapshot`, `computed_styles`, `console_capture`, `dom_snapshot`, `list_interactive_elements`, `hit_test`, `network_log`, `page_metadata`, `performance_metrics`, `schema_extract`. Compare/align/visual-diff family remain ephemeral-only (single-screenshot tools — session reuse doesn't unlock value).
-- **`wp-gutenberg` plugin:** all post-editing tools accept `session_id` (routes through `resolveGutenbergSession`).
-- **`design-compare` plugin:** ephemeral-only.
+> **Hazard:** one-shot browsers cannot accept cookies, storage, or auth state from prior calls, because every one-shot call is a fresh anonymous browser (a call whose page shares a site with an open session adds a note naming that session). For multi-step flows that need persistence (login → action → capture), open a session and pass `session_id` or `tab_id` to every call, or pass `keep_session: true` on the first call to keep its browser.
 
-> **Hazard:** ephemeral sessions cannot accept cookies, storage, or auth state from prior calls — every ephemeral call is a fresh anonymous browser. For multi-step flows that need persistence (login → action → capture), open a session and pass `session_id` to every call.
+> **Hazard (page_log window).** `page_log` attaches its event listeners when the call starts, so events emitted *before* the call (during prior tool calls or the initial page load) are NOT captured — Playwright only delivers events while a listener is registered on the Page. To capture a fresh page load on a reused session, pass `url` along with `session_id` or `tab_id` (the tool navigates inside the listener window; with `url` the log covers the whole load). For "what's already in the page", use `evaluate_script({ session_id, script: "..." })` to read console buffers or perform fetches directly.
 
-> **Hazard (capture-tools window).** `console_capture` and `network_log` attach their event listeners at tool-call time, so events emitted *before* the call (during prior tool calls or the initial page load) are NOT captured — Playwright only delivers events while a listener is registered on the Page. To capture a fresh page load on a reused session, pass `url` along with `session_id` (the tool will navigate inside the listener window). For "what's already in the page", use `evaluate_script({ session_id, script: "..." })` to read console buffers or perform fetches directly.
-
-> **`performance_metrics` on a reused session** returns metrics from the original navigation (potentially stale). Re-navigate via `navigate({ session_id, url })` first if you want fresh load metrics — or pass `url` to the tool to trigger the navigation inline.
+> **`performance_metrics` on a reused session** returns metrics from the original navigation (potentially stale). Pass `url` to the tool to trigger the navigation inline, or re-navigate via `navigate({ session_id, url })` first, if you want fresh load metrics.
 
 ### Download contract {#download-contract}
 
-- Every session tracks the downloads its own tabs start (main tab, `open_tab` tabs, claimed popups). Sessions sharing one attach_cdp profile don't see each other's downloads.
-- `wait_for_download({ session_id, timeout? })` returns the oldest download it hasn't returned yet, once that download finishes. Call it after the click that starts the download; a download that already finished comes back immediately, so there's no race. With no download started by `timeout` (default 30000) it returns an error; with one still running it returns that entry with `state: "in_progress"`, and the next call waits for the same entry.
+- Every session tracks the downloads its own tabs start (first tab, tabs opened with `tabs`, claimed popups). Sessions sharing one attach_cdp profile don't see each other's downloads.
+- `downloads({ action: "wait", session_id, timeout? })` returns the oldest download it hasn't returned yet, once that download finishes. Call it after the click that starts the download; a download that already finished comes back immediately, so there's no race. With no download started by `timeout` (default 30000) it returns an error; with one still running it returns that entry with `state: "in_progress"`, and the next call waits for the same entry.
 - Each entry: `id`, `tab_id`, `url`, `suggested_filename`, `state` (`in_progress` | `completed` | `failed`), `path`, `browser_path`, `bytes`, `error`, `started_at`, `finished_at`. A `failed` entry is returned as an error result.
 - `path` is always a path the MCP host can open. A Windows browser driven from WSL reports `C:\...`; `path` is the `/mnt/c/...` form and `browser_path` keeps the Windows original.
-- **attach_cdp default:** the browser's own download folder (its Downloads setting) under the real filename. `download_dir` is `null` in `open_session` / `list_downloads` output to mean this. If the profile asks where to save each file, the browser's Save dialog opens and the download stays `in_progress` until someone answers it.
+- **attach_cdp default:** the browser's own download folder (its Downloads setting) under the real filename. `download_dir` is `null` in `open_session` / `downloads` (`list`) output to mean this. If the profile asks where to save each file, the browser's Save dialog opens and the download stays `in_progress` until someone answers it.
 - **Other sessions default:** `<output_dir>/downloads`. Playwright's own copy is a GUID-named temp file deleted with the session; browser-mcp copies it out under the real filename.
-- `download_dir` (on `open_session`, or `set_download_dir({ session_id, path })` later; omit `path` to restore the default) accepts a Linux/WSL path (absolute, relative to the server's cwd, or `~/...`) and, on WSL, a Windows path (`C:\...`, `\\wsl.localhost\<distro>\...`). The folder is created if missing. It applies to downloads that start after it's set. On attach_cdp the browser still saves into its own folder first and the file is then moved.
+- `download_dir` (on `open_session`, or `downloads({ action: "set_dir", session_id, download_dir })` later; omit `download_dir` to restore the default) accepts a Linux/WSL path (absolute, relative to the server's cwd, or `~/...`) and, on WSL, a Windows path (`C:\...`, `\\wsl.localhost\<distro>\...`). The folder is created if missing. It applies to downloads that start after it's set. On attach_cdp the browser still saves into its own folder first and the file is then moved.
 - A taken name gets ` (1)`, ` (2)`… appended before the extension.
 
 > **Hazard (old browser-mcp on a shared profile):** Playwright's `connectOverCDP` without `noDefaults` points the browser's downloads at a temp folder on the connecting machine (`/tmp/playwright-artifacts-*`, GUID filenames). browser-mcp connects with `noDefaults` and sets the browser's own download behavior again right after connecting. The setting is per browser profile, so a browser-mcp version without this fix attaching to the same profile switches it back for everyone, and downloads fail again until a current version opens a session there. See § Diagnosis › Download fails with a GUID filename.
@@ -282,23 +300,23 @@ Assertions inside `actions` produce `assertions` output messages but don't fail 
 ### Prompt contract {#prompt-contract}
 
 - A session holds every prompt its own tabs open until you answer it: dialogs (`alert`, `confirm`, `prompt`, `beforeunload`; all engines), permission requests (camera, microphone, geolocation, notifications, clipboard read, MIDI, local fonts, window management, idle detection, storage access; Chromium only), and HTTP logins (Basic / Digest / NTLM on the tab's page loads, not cross-site iframes; Chromium only). Nothing is answered for you, and Playwright's default of dismissing dialogs is off.
-- Every tool result on the session ends with a `⏸ Waiting for an answer` block listing the waiting prompts. `list_prompts({ session_id })` returns them as objects: `prompt_id`, `kind` (`dialog` | `permission` | `http_auth`), `tab_id`, `url` (page URL, requesting origin, or request URL), `opened_at`, and per kind `dialog_type` / `message` / `default_value`, `permissions`, or `realm` / `scheme` / `source` / `credentials_rejected`. `list_sessions` and `open_session` include them as `prompts`.
-- `respond_prompt({ session_id, prompt_id, action: "accept" | "dismiss", text?, username?, password? })`:
+- Every tool result on the session ends with a `⏸ Waiting for an answer` block listing the waiting prompts. `list_prompts({ session_id })` (or `tab_id`) returns them as objects: `prompt_id`, `kind` (`dialog` | `permission` | `http_auth`), `tab_id`, `url` (page URL, requesting origin, or request URL), `opened_at`, and per kind `dialog_type` / `message` / `default_value`, `permissions`, or `realm` / `scheme` / `source` / `credentials_rejected`. `list_sessions` and `open_session` include them as `prompts`.
+- `respond_prompt({ session_id, prompt_id, action: "accept" | "dismiss", text?, username?, password? })` (`session_id` or `tab_id`):
   - Dialog: accept (with `text` for `prompt()`) or dismiss.
   - Permission: accept grants the permissions to that origin and the page's call goes ahead; dismiss rejects only that call (`NotAllowedError`, geolocation error code 1, `Notification` → `"denied"`). Neither is saved in the profile: a later session on the same profile asks again.
   - HTTP login: accept needs `username` + `password`. Wrong credentials open a new prompt with `credentials_rejected: true`. Dismiss cancels, and the page gets the server's 401 response.
 - **A prompt opens during a call on its tab:** the call returns within about a second with an error saying it stopped waiting, plus the prompt list. What the call started (a click, a navigation) continues once you answer; check the page afterwards. Prompts on the session's other tabs don't stop the call; they only show up in the list.
-- **A dialog is waiting on the target tab:** the page can't run anything until it's answered, so page tools on that tab return an error without running. Tools that don't touch the tab still run: `list_prompts`, `respond_prompt`, `handle_next_dialog`, `list_sessions`, `list_tabs`, `open_tab`, `close_tab`, `claim_tab`, `close_session`, `close_browser`, `browser_status`, `set_window`, cookie tools, and download tools.
-- `handle_next_dialog({ session_id, tab_id?, action, text? })` answers the next dialog on a tab right away instead of holding it. Call it before the action that opens the dialog.
-- A call whose permission is already `granted` or `denied` isn't held. Requests from cross-site iframes are held too, listed with the iframe's origin. A permission request a click starts can reach the list just after the click returns, so if the result doesn't show one you expected, call `list_prompts`. Permission tracking and `watch_page` add no globals to the page (they report through console messages, which `console_capture` leaves out), so bot checks such as Cloudflare's challenge pass on session tabs. Closing a tab drops its prompts; closing a session dismisses its dialogs, rejects its permission requests, and cancels its logins.
+- **A dialog is waiting on the target tab:** the page can't run anything until it's answered, so page tools on that tab return an error without running. Tools that don't touch the tab still run: `list_prompts`, `respond_prompt`, `list_sessions`, `close_session`, `set_window`, `emulate_media`, `cookies`, `downloads`, the `tabs` actions `open`, `list`, `close` and `claim`, and the `watches` actions `unwatch` and `list`.
+- `respond_prompt({ session_id, tab_id?, next: true, action, text? })` answers the next dialog on a tab (`tab_id`, default the active tab) right away instead of holding it, and returns `{ session_id, tab_id, next_dialog }`. Call it before the action that opens the dialog. `next` replaces `prompt_id`, and doesn't cover HTTP logins.
+- A call whose permission is already `granted` or `denied` isn't held. Requests from cross-site iframes are held too, listed with the iframe's origin. A permission request a click starts can reach the list just after the click returns, so if the result doesn't show one you expected, call `list_prompts`. Permission tracking and `watches` add no globals to the page (they report through console messages, which `page_log` leaves out), so bot checks such as Cloudflare's challenge pass on session tabs. Closing a tab drops its prompts; closing a session dismisses its dialogs, rejects its permission requests, and cancels its logins.
 
-> **Hazard (shared attach_cdp profile):** while any session is attached, a dialog on a tab no session owns (e.g. its owner's server exited) stays open, because each session leaves other sessions' dialogs to their owner. Before this feature Playwright dismissed it. `claim_tab` it and close it, or answer it in the browser window.
+> **Hazard (shared attach_cdp profile):** while any session is attached, a dialog on a tab no session owns (e.g. its owner's server exited) stays open, because each session leaves other sessions' dialogs to their owner. Before this feature Playwright dismissed it. Claim it with `tabs` (`action: "claim"`) and close it, or answer it in the browser window.
 
 ### Watch contract {#watch-contract}
 
-- `watch_page({ session_id, tab_id?, name, selector?, mode?, title?, notifications?, logged_in_selector?, logged_out_url?, reload_ms? })` saves a watch of the tab's current URL in `~/.browser-mcp/watches/<name>/` (`BROWSER_MCP_WATCH_DIR`), starts its background watcher, and returns `{ matched, last_items | value, title, watcher: { pid, started, error? }, command, wait_command, events_file }`. A watch with the same name is replaced.
-- `selector` is CSS only (no `role=` / `text=`), matched in the document and in open shadow roots. `mode: "items"` (default) reports each text new under it as `added`; `mode: "value"` reports the first match's text changing as `changed` with `from` / `to`. `title` defaults to true only without a selector. `notifications` (default true) reports the site's `new Notification(...)` and `registration.showNotification(...)` calls; sites often send them only with notification permission and while the tab is hidden.
-- `browser-mcp watch --name=<name> [--wait] [--timeout=<ms>] [--follow]` starts the watcher if it isn't running (lock file, so concurrent runs start one), prints each event after the last printed one as a JSON line (`seq`, `time`, `url`, `type`, …), and ends with `VERDICT: EVENTS | NONE | TIMEOUT | ENDED | ERROR` (exit 0 / 0 / 2 / 3 / 1). `--wait` waits for the next event, and `--follow` keeps printing until the watch ends. Without `--name` it lists the watches. `browser-mcp unwatch --name=<name>` stops the watcher and deletes the watch.
+- `watches({ action: "watch", session_id, tab_id?, name, selector?, mode?, title?, notifications?, logged_in_selector?, logged_out_url?, reload_ms? })` saves a watch of the tab's current URL in `~/.browser-mcp/watches/<name>/` (`BROWSER_MCP_WATCH_DIR`), starts its background watcher, and returns `{ matched, last_items | value, title, watcher: { pid, started, error? }, command, wait_command, events_file }`. A watch with the same name is replaced.
+- `selector` is CSS only (no `role=` / `text=`, because the watcher reads the page with its own script), matched in the document and in open shadow roots. `mode: "items"` (default) reports each text new under it as `added`; `mode: "value"` reports the first match's text changing as `changed` with `from` / `to`. `title` defaults to true only without a selector. `notifications` (default true) reports the site's `new Notification(...)` and `registration.showNotification(...)` calls; sites often send them only with notification permission and while the tab is hidden.
+- `browser-mcp watch --name=<name> [--wait] [--timeout=<ms>] [--follow]` starts the watcher if it isn't running (lock file, so concurrent runs start one), prints each event after the last printed one as a JSON line (`seq`, `time`, `url`, `type`, …), and ends with `VERDICT: EVENTS | NONE | TIMEOUT | ENDED | ERROR` (exit 0 / 0 / 2 / 3 / 1). `--wait` waits for the next event, and `--follow` keeps printing until the watch ends. Without `--name` it lists the watches. `browser-mcp unwatch --name=<name>` (or `watches` with `action: "unwatch"`) stops the watcher and deletes the watch; `watches` with `action: "list"` lists them.
 - The watch folder keeps what was last reported (per-text counts, the value, the title). A restarted watcher compares the page with it first, so events cover what changed while no watcher ran (crash, reboot), and nothing is reported twice. A text appearing more times than ever before is new; re-rendered messages aren't.
 - `ended` events: `logged_out` (URL matches `logged_out_url`, or `logged_in_selector` missing 15 s after a load), `browser_closed`, `error`. The watcher exits; the next run starts it again and reports `logged_out` again while the site is still logged out.
 - Dialogs and permission requests in the watcher's tab are dismissed and reported as `prompt` events, because a held dialog stops the page.
@@ -306,22 +324,22 @@ Assertions inside `actions` produce `assertions` output messages but don't fail 
 
 > **Hazard (selector includes a changing timestamp):** in items mode a message is its text, so a relative time inside the matched element ("now" → "1 min") makes the same message look new. Match the element with only the message body.
 
-### Pause / resume contract {#pause-resume-contract}
+### Snapshot contract {#snapshot-contract}
 
 For flows that need to hand off to a human (captcha, MFA prompt, age gate) without losing auth state.
 
-- **`pause_session({ session_id })`** → returns `{ session_id, paused_at, snapshot }`. The `snapshot` is opaque-ish JSON containing `storage_state` (cookies + per-origin localStorage / sessionStorage) plus the launch options (viewport, user_agent, locale, timezone, has_touch, the `emulate_media` settings as `media`, browser, url at pause time). The original session is closed; treat the returned id as gone.
-- **`resume_session({ snapshot, ...overrides })`** → opens a NEW session hydrated from the snapshot. Returns a new `session_id`. The browser engine is locked to the snapshot's value (resuming chromium-storageState on firefox would silently drop the cookies); per-call overrides for `headless` / `idle_ttl_ms` / `wall_ttl_ms` / `output_dir` are honored.
+- **`close_session({ session_id, save: true })`** → returns `{ session_id, paused_at, snapshot }` and closes the session; treat the returned id as gone. The `snapshot` is opaque-ish JSON containing `storage_state` (cookies + per-origin localStorage / sessionStorage) plus the launch options (the active tab's viewport, user_agent, locale, timezone, has_touch, the `emulate_media` settings as `media`, `init_script`, browser, and the active tab's url at save time).
+- **`open_session({ snapshot, ...overrides })`** → opens a NEW session hydrated from the snapshot. Returns a new `session_id`. The browser engine is locked to the snapshot's value (resuming chromium-storageState on firefox would silently drop the cookies): a different `browser` is an error. Fields you also pass (`headless`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`, ...) override the snapshot's.
 
-What does NOT carry across pause/resume: in-page JS state, scroll position, in-progress form data, dynamic SPA state, secondary tabs. Only the storage layer + launch shape. Use this for "I just need cookies after the user solves the captcha"; not for "the agent was halfway through a multi-step form".
+What does NOT carry across a snapshot: in-page JS state, scroll position, in-progress form data, dynamic SPA state, secondary tabs. Only the storage layer + launch shape. Use this for "I just need cookies after the user solves the captcha"; not for "the agent was halfway through a multi-step form".
 
-**Not supported on `attach_cdp` sessions** — their state lives in the underlying browser's User Data profile, not in a Playwright-managed context, so the snapshot model doesn't apply. Errors with a clear `not_supported` message. To carry state across closes on an `attach_cdp` flow, point `user_data_dir` at a persistent path (or use the same path on the next attach).
+**Not supported on `attach_cdp` sessions** — their state lives in the underlying browser's User Data profile, not in a Playwright-managed context, so the snapshot model doesn't apply. `save` errors with a clear message, and `snapshot` can't be combined with `attach_cdp`. To carry state across closes on an `attach_cdp` flow, point `user_data_dir` at a persistent path (or use the same path on the next attach).
 
-**Not supported with `record_video: true`** (would truncate the video file) or while a `trace_start` is active.
+**Not supported with `record_video: true`** (would truncate the video file) or while a `trace` is recording (`save` errors).
 
 > **`evaluate_script` no-nav mode.** When `session_id` is provided and `url` is omitted, `evaluate_script` runs the snippet on the session's current page without navigating. This is the supported path for "run JS on whatever page is open right now" — including running `fetch()` against the page's origin so cookies + nonces flow naturally (REST PUT, custom AJAX endpoints, etc.).
 
-> **Popup tabs are auto-tracked, opener-filtered.** When a click on a `target="_blank"` link (or a user-gesture-bound `window.open()`) spawns a new tab, the session's `context.on('page')` listener auto-registers it under a fresh `tab_id` (e.g. `tab2`, `tab3`). The popup surfaces immediately in `list_tabs` and `info.tabs`, and `switch_tab({ session_id, tab_id })` + the standard read/interact primitives work on it without further setup. The active tab is NOT auto-shifted to the popup — the caller decides via `switch_tab`. External `page.close()` (user clicks the X on a popup, or a script calls `window.close()`) also auto-removes the tab from the session, with `active_tab_id` falling back to the most-recently-added remaining tab. **Opener filter (multi-server safety):** the listener only claims a popup if `popup.opener()` resolves to a page already in *this* session's pages map. Popups opened by other browser-mcp servers sharing the same profile (see § Multi-server shared profile) and popups created via `rel="noopener"` (opener is null) are NOT auto-claimed — they're orphans you can pick up with manual `addTab` flows.
+> **Popup tabs are auto-tracked, opener-filtered.** When a click on a `target="_blank"` link (or a user-gesture-bound `window.open()`) spawns a new tab, the session's `context.on('page')` listener auto-registers it under a fresh `tab_id` (e.g. `tab2`, `tab3`). The popup surfaces immediately in `tabs` (`action: "list"`) and `list_sessions`, and `tabs({ action: "switch", tab_id })` + the standard read/interact primitives (or just `tab_id` on any page tool) work on it without further setup. The active tab is NOT auto-shifted to the popup — the caller decides via `tabs` `switch`. External `page.close()` (user clicks the X on a popup, or a script calls `window.close()`) also auto-removes the tab from the session, with `active_tab_id` falling back to the most-recently-added remaining tab. **Opener filter (multi-server safety):** the listener only claims a popup if `popup.opener()` resolves to a page already in *this* session's pages map. Popups opened by other browser-mcp servers sharing the same profile (see § Multi-server shared profile) and popups created via `rel="noopener"` (opener is null) are NOT auto-claimed — they're orphans you can take over with `tabs` (`action: "claim"`).
 
 ### Multi-server shared profile {#multi-server-shared-profile}
 
@@ -338,138 +356,116 @@ Coordinated via a sidecar file `<user_data_dir>/.bm-browser.json` (with a `.bm-b
 
 Attaching doesn't change any tab's settings: browser-mcp connects with Playwright's `noDefaults`, so every tab keeps the browser's own `prefers-color-scheme`, `prefers-reduced-motion`, `forced-colors`, `prefers-contrast` and download behavior, and a session opening doesn't reset another session's `emulate_media` settings. browser-mcp turns on focus emulation for each session's own tabs, so they act focused (`document.hasFocus()`, focus events) while the window is hidden. An endpoint browser that isn't a Windows browser is recognized as in use only by sessions in the same browser-mcp process.
 
-Tab ownership across sessions is enforced by the opener filter described in the popup-auto-track note above. Practically: each session sees only its own tabs in `list_tabs`, can only `switch_tab` to its own tabs, and `close_session` only closes its own tabs.
+Tab ownership across sessions is enforced by the opener filter described in the popup-auto-track note above. Practically: each session sees only its own tabs in `tabs` `list`, can only switch to its own tabs, and `close_session` only closes its own tabs.
 
 Limitations:
-- `rel="noopener"` popups: Playwright's `Page.opener()` resolves through CDP's `Target.openerId` (which IS set regardless of `rel="noopener"` — the noopener attribute only nulls JS-side `window.opener`). So opener-filter claims rel=noopener popups normally. True orphans appear only for pages with no CDP openerId — typically `context.newPage()` calls from another browser-mcp server, or tabs that existed before any browser-mcp attached. Use `claim_tab({ session_id, url_pattern })` to take ownership of these.
+- `rel="noopener"` popups: Playwright's `Page.opener()` resolves through CDP's `Target.openerId` (which IS set regardless of `rel="noopener"` — the noopener attribute only nulls JS-side `window.opener`). So opener-filter claims rel=noopener popups normally. True orphans appear only for pages with no CDP openerId — typically `context.newPage()` calls from another browser-mcp server, or tabs that existed before any browser-mcp attached. Use `tabs({ action: "claim", session_id, url_pattern })` to take ownership of these.
 - Sidecar lock is held during the full spawn flow (up to ~60s timeout). A second session attempting to open during the first's spawn window will block until the first writes the sidecar.
 - Once one session has spawned, subsequent attaches are fast (no spawn, no relay re-setup).
 
 ### Multi-server primitives {#multi-server-primitives}
 
-Three primitives layer on top of the shared-profile architecture:
+Four calls layer on top of the shared-profile architecture:
 
-- **`close_browser({ session_id, force? })`** — force-nuke a shared-profile browser tree. Polite default (`force: false`) refuses if other browser-mcp servers are still attached and tells you to use `close_session` instead (last-out auto-kills via sidecar refcount). With `force: true`, taskkills the browser anyway — other servers' sessions become abandoned-but-running, surfacing as CDP disconnects on their next tool call. Use force for recovery scenarios (browser is in a weird state and you need a clean slate). Plain `close_session` is the right teardown 99% of the time.
+- **`close_session({ session_id, kill_browser: true, force? })`**: force-nuke a shared-profile browser tree. Polite default (`force: false`) refuses if other browser-mcp servers are still attached and tells you to use a plain `close_session` instead (last-out auto-kills via sidecar refcount). With `force: true`, taskkills the browser anyway — other servers' sessions become abandoned-but-running, surfacing as CDP disconnects on their next tool call. Use force for recovery scenarios (browser is in a weird state and you need a clean slate). A plain `close_session` is the right teardown 99% of the time. `kill_browser` can't be combined with `save`, and `force` needs `kill_browser`.
 
-- **`claim_tab({ session_id, url_pattern, target_index? })`** — take ownership of an unowned tab in the shared browser context. `url_pattern` is a substring by default; wrap in `/.../flags` for regex. Returns the new `tab_id` under which the page is now tracked. Errors clearly when no unowned page matches. Use for tabs another browser-mcp server opened that you want to drive, or for pre-existing tabs in the profile.
+- **`tabs({ action: "claim", session_id, url_pattern, target_index? })`**: take ownership of an unowned tab in the shared browser context. `url_pattern` is a substring by default; wrap in `/.../flags` for regex. Returns the new `tab_id` under which the page is now tracked. Errors clearly when no unowned page matches. Use for tabs another browser-mcp server opened that you want to drive, or for pre-existing tabs in the profile.
 
-- **`list_tabs({ session_id, include_other_agents? })`** — `include_other_agents: true` adds unowned pages in the shared context to the output with `owner: "orphan"` (no `tab_id`; use `claim_tab` to take ownership first). Default `false` (only your tabs surface). Pure observability; useful for debugging multi-agent scenarios.
+- **`tabs({ action: "list", session_id, include_other_agents? })`**: `include_other_agents: true` adds unowned pages in the shared context to the output with `owner: "orphan"` (no `tab_id`; claim one first to take ownership). Default `false` (only your tabs surface). Pure observability; useful for debugging multi-agent scenarios.
 
-- **`browser_status({ session_id })`** — read-only introspection of the shared-profile coordination state. Returns the full sidecar view (cdp_port, relay_port, root_pid, process_name, spawned_at, complete attached_sessions array) plus this agent's perspective (attached_via, own_tabs_count, orphan_tabs_count, peer_count, this_browser_mcp_pid). Use to debug "who owns this tab" / "is the sidecar consistent with my view" / "how many peer servers are attached". `attached_via` values: `spawn` (we launched Chromium), `existing` (we attached to a sibling browser-mcp server's spawned Chromium), `adopted` (no live sidecar but we discovered a browser-mcp-signature Chromium from a prior crashed Node process and rebuilt the sidecar + relay around it). On non-attach_cdp sessions returns a minimal response (is_attach_cdp:false).
+- **`list_sessions({ session_id })`**: read-only introspection of the shared-profile coordination state, in `shared_browser`. Returns the full sidecar view (cdp_port, relay_port, root_pid, process_name, spawned_at, complete attached_sessions array) plus this agent's perspective (attached_via, own_tabs_count, orphan_tabs_count, peer_count, this_browser_mcp_pid). Use to debug "who owns this tab" / "is the sidecar consistent with my view" / "how many peer servers are attached". `attached_via` values: `spawn` (we launched Chromium), `existing` (we attached to a sibling browser-mcp server's spawned Chromium), `adopted` (no live sidecar but we discovered a browser-mcp-signature Chromium from a prior crashed Node process and rebuilt the sidecar + relay around it). On non-attach_cdp sessions `shared_browser` is `null`.
 
-> **`attach_cdp` mode on `open_session`** (chromium-only). `attach_cdp: true` auto-launches an isolated real Edge instance on a session-scoped temp profile and connects over CDP; `attach_cdp: "http://host:port"` attaches to a user-managed browser already running with CDP exposed. Use when the real browser engine, real cookies, or installed extensions/policies matter — not when Playwright's bundled Chromium suffices. Cannot combine with `record_video`. Per-call knobs: `executable_path` (overrides `BROWSER_MCP_EDGE_EXE`), `user_data_dir` (reuse a persistent profile dir), `auto_launch` (explicit override), `headless` (default true; pass false for visible window), `restore_previous_tabs` (default false — closes any session-restore tabs Chromium reopens on attach; pass true to opt into Chromium's native restore behavior; on a browser other active sessions use, in this or another browser-mcp process, no tab is closed and the session gets its own new tab), `human_behavior` (default true with `attach_cdp`, false otherwise; input acts like a person's so bot checks like Cloudflare's see what they expect. `click`, `hover`, `check`, `uncheck`, `drag`, `click_to_upload` and evaluate_script click/hover actions move the mouse to a random whole-pixel point in the element along a path whose shape and speed are picked at random each time, taking longer for far or small targets and sometimes overshooting and correcting, and hold each press 50-150 ms; an element out of view is scrolled to with the mouse wheel first. `scroll` uses the wheel, so `x`/`y` are rounded to notches of about 110 px and the result reports the distance moved. `type_text` and the `type` action click into the field unless it has focus, clear it with select-all and Backspace (or press End to add), and type key by key at 45-140 ms per key with Shift held for capitals. Text over 200 characters is pasted: real Ctrl+V key events and a paste event with the text, without touching the clipboard (the paste event is script-made, so a page checking `isTrusted` can tell). A date input is typed into its segments, retrying in another day/month/year order if the first gives the wrong date; time, color, range and other picker inputs are set directly after a 0.8-2 s pause. `press_key` holds each key and clicks its `selector` to focus it. `select_option` clicks the dropdown open, moves with the arrow keys and presses Enter, so the page gets trusted events; a `<select multiple>` is set directly. Cost: about 0.3-0.5 s per click, 5 s per 50 typed characters). **Per-product validation status (Windows/WSL):** Edge ✓ (validated 2026-05-07 + lifecycle fix 2026-05-12), Chrome ✓ (validated 2026-05-12). Brave / Vivaldi / Opera are code-supported but not live-validated — the same spawn + relay + teardown path executes, but per-product FRE dialogs or default-browser prompts may surface that we haven't documented. **Footgun:** never OS-kill the attached browser (Task Manager, `taskkill /IM msedge.exe`) — Edge shares its process group with the user's real Edge, so OS-kill takes both down. `close_session` is the only safe teardown; it kills the spawned browser tree via the root PID captured at spawn (taskkill /F /T). On WSL, a transparent Windows-side PowerShell TCP relay bridges WSL2 NAT to Windows-host loopback CDP (relay torn down with the browser; `BROWSER_MCP_CDP_DEBUG=1` logs to `%TEMP%\browser-mcp\<session>\relay.log`). **Hidden window (Windows / WSL):** the browser starts hidden. Its window is transparent and click-through, has no taskbar button and no Alt+Tab entry, never takes focus, and covers the screen's work area (the screen minus the taskbar). It is restored, not minimized, because Chromium stops rendering minimized windows and screenshots hang; a transparent window keeps rendering, so every tool works while hidden. `open_tab` opens a background tab in the same window, and `switch_tab` doesn't bring the window forward, so neither takes focus; a popup's window is hidden too. For human-interactive flows (login/MFA/captcha, or a prompt the user should answer), call `set_window({ session_id, state: "show" })` to bring the window to the front with focus, on the session's active tab, and `set_window({ session_id, state: "hide" })` when they're done, which gives focus back to the window they were in. The state belongs to the browser, so every session on a shared profile sees the same window, and a session that attaches to a browser another session already uses leaves its window as it is. A user-managed browser (`attach_cdp: "http://…"`) is hidden the same way and shown again when its last session closes.
+> **`attach_cdp` mode on `open_session`** (chromium-only). `attach_cdp: true` auto-launches an isolated real Edge instance on a session-scoped temp profile and connects over CDP; `attach_cdp: "http://host:port"` attaches to a user-managed browser already running with CDP exposed. Use when the real browser engine, real cookies, or installed extensions/policies matter — not when Playwright's bundled Chromium suffices. Cannot combine with `record_video`. Per-call knobs: `executable_path` (overrides `BROWSER_MCP_EDGE_EXE`), `user_data_dir` (reuse a persistent profile dir), `auto_launch` (explicit override), `headless` (default true; pass false for visible window), `restore_previous_tabs` (default false — closes any session-restore tabs Chromium reopens on attach; pass true to opt into Chromium's native restore behavior; on a browser other active sessions use, in this or another browser-mcp process, no tab is closed and the session gets its own new tab), `human_behavior` (default true with `attach_cdp`, false otherwise; input acts like a person's so bot checks like Cloudflare's see what they expect. `click`, `hover`, `check`, `drag`, `upload_file` with `via: "click"` and `actions` click/hover steps move the mouse to a random whole-pixel point in the element along a path whose shape and speed are picked at random each time, taking longer for far or small targets and sometimes overshooting and correcting, and hold each press 50-150 ms; an element out of view is scrolled to with the mouse wheel first. `scroll` uses the wheel, so `x`/`y` are rounded to notches of about 110 px and the result reports the distance moved. `type_text` and the `type` action click into the field unless it has focus, clear it with select-all and Backspace (or press End to add), and type key by key at 45-140 ms per key with Shift held for capitals. Text over 200 characters is pasted: real Ctrl+V key events and a paste event with the text, without touching the clipboard (the paste event is script-made, so a page checking `isTrusted` can tell). A date input is typed into its segments, retrying in another day/month/year order if the first gives the wrong date; time, color, range and other picker inputs are set directly after a 0.8-2 s pause. `press_key` holds each key and clicks its `selector` to focus it. `select_option` clicks the dropdown open, moves with the arrow keys and presses Enter, so the page gets trusted events; a `<select multiple>` is set directly. Cost: about 0.3-0.5 s per click, 5 s per 50 typed characters). **Per-product validation status (Windows/WSL):** Edge ✓ (validated 2026-05-07 + lifecycle fix 2026-05-12), Chrome ✓ (validated 2026-05-12). Brave / Vivaldi / Opera are code-supported but not live-validated — the same spawn + relay + teardown path executes, but per-product FRE dialogs or default-browser prompts may surface that we haven't documented. **Footgun:** never OS-kill the attached browser (Task Manager, `taskkill /IM msedge.exe`) — Edge shares its process group with the user's real Edge, so OS-kill takes both down. `close_session` is the only safe teardown; it kills the spawned browser tree via the root PID captured at spawn (taskkill /F /T). On WSL, a transparent Windows-side PowerShell TCP relay bridges WSL2 NAT to Windows-host loopback CDP (relay torn down with the browser; `BROWSER_MCP_CDP_DEBUG=1` logs to `%TEMP%\browser-mcp\<session>\relay.log`). **Hidden window (Windows / WSL):** the browser starts hidden. Its window is transparent and click-through, has no taskbar button and no Alt+Tab entry, never takes focus, and covers the screen's work area (the screen minus the taskbar). It is restored, not minimized, because Chromium stops rendering minimized windows and screenshots hang; a transparent window keeps rendering, so every tool works while hidden. `tabs` `open` opens a background tab in the same window, and `tabs` `switch` doesn't bring the window forward, so neither takes focus; a popup's window is hidden too. For human-interactive flows (login/MFA/captcha, or a prompt the user should answer), call `set_window({ session_id, state: "show" })` to bring the window to the front with focus, on the session's active tab, and `set_window({ session_id, state: "hide" })` when they're done, which gives focus back to the window they were in. The state belongs to the browser, so every session on a shared profile sees the same window, and a session that attaches to a browser another session already uses leaves its window as it is. A user-managed browser (`attach_cdp: "http://…"`) is hidden the same way and shown again when its last session closes.
 
 ### BrowserStack contract {#browserstack-contract}
 
-`useBrowserStack: true` routes a call to BrowserStack instead of a local browser. On an **ephemeral** call (no `session_id`) it is per-call, accepted by `multi_screenshot`, `element_screenshot`, and every `dev` / `design-compare` tool. `open_session` also accepts it to open a **persistent** BrowserStack session whose `session_id` is reused across calls exactly like a local one (with `browserStackDevice` → a real iOS device). Requires `BROWSERSTACK_USERNAME` / `BROWSERSTACK_ACCESS_KEY` in the server env; a fresh server process must be running for the env to be present.
+`use_browser_stack: true` routes a call to BrowserStack instead of a local browser. On a **one-shot** call (a page tool with `url` and no `session_id` or `tab_id`) it is per-call, accepted by every page tool, `screenshot` and `compare` sides included. With `session_id` or `tab_id` it is an error naming `open_session`. `open_session` also accepts it to open a **persistent** BrowserStack session whose `session_id` is reused across calls exactly like a local one (with `browser_stack_device` → a real iOS device). Requires `BROWSERSTACK_USERNAME` / `BROWSERSTACK_ACCESS_KEY` in the server env; a fresh server process must be running for the env to be present.
 
-Persistent BrowserStack sessions (`open_session({ useBrowserStack: true })`):
+Persistent BrowserStack sessions (`open_session({ use_browser_stack: true })`):
 - **Idle ceiling.** BrowserStack force-closes the remote session after 300s of inactivity (its server-side max). Keep it active (a tool call within ~5 min) or the next call surfaces a disconnect.
 - **No `record_video`** (rejected — Playwright's video API needs a locally-launched context, not a remote connect). BrowserStack records every session server-side anyway; fetch the video via its dashboard / REST API (`builds.json` → build sessions → `video_url`).
 - **Mutually exclusive with `attach_cdp`.**
-- **Local Testing** (`browserStackLocal: true`). Opens a BrowserStack Local tunnel (the `browserstack-local` daemon) so the remote browser / device can reach private URLs served from the machine running the MCP — `localhost`, a dev vhost, an internal host. The tunnel is a shared, ref-counted singleton: it starts on the first tunneled session and stops when the last one closes. Only `BROWSERSTACK_ACCESS_KEY` is needed (the tunnel authenticates with the access key). See **Local URLs** below for host-resolution caveats.
+- **Local Testing** (`browser_stack_local: true`). Opens a BrowserStack Local tunnel (the `browserstack-local` daemon) so the remote browser / device can reach private URLs served from the machine running the MCP — `localhost`, a dev vhost, an internal host. The tunnel is a shared, ref-counted singleton: it starts on the first tunneled session and stops when the last one closes. Only `BROWSERSTACK_ACCESS_KEY` is needed (the tunnel authenticates with the access key). See **Local URLs** below for host-resolution caveats.
 
 Per-call targeting:
-- `browserStackOs` — desktop OS host, e.g. `"Windows"`, `"OS X"`. Default `"Windows"`. Ignored when `browserStackDevice` is set.
-- `browserStackOsVersion` — `"11"` / `"Sequoia"` for desktop; the iOS version (e.g. `"17"`) for a device. Desktop default `"11"`.
-- `browserStackDevice` — real device name, e.g. `"iPhone 15 Pro Max"`. Routes to a **real iOS device running Apple Safari**.
-- `browserStackLocal` — `true` routes the session through a BrowserStack Local tunnel so it can reach private / localhost URLs served from the MCP host (see **Local URLs** below). Needs `BROWSERSTACK_ACCESS_KEY`.
+- `browser_stack_os`: desktop OS host, e.g. `"Windows"`, `"OS X"`. Default `"Windows"`. Ignored when `browser_stack_device` is set.
+- `browser_stack_os_version`: `"11"` / `"Sequoia"` for desktop; the iOS version (e.g. `"17"`) for a device. Desktop default `"11"`.
+- `browser_stack_device`: real device name, e.g. `"iPhone 15 Pro Max"`. Routes to a **real iOS device running Apple Safari**.
+- `browser_stack_local`: `true` routes the session through a BrowserStack Local tunnel so it can reach private / localhost URLs served from the MCP host (see **Local URLs** below). Needs `BROWSERSTACK_ACCESS_KEY`.
 
-Engine mapping: the local `browser` enum maps to BrowserStack's identifiers — `chromium`→`playwright-chromium`, `firefox`→`playwright-firefox`, `webkit`→`playwright-webkit`, `chrome`/`edge` pass through. **`webkit` on a desktop host is Playwright-WebKit on that OS, NOT Apple Safari** — real Safari requires `browserStackDevice` (a real iOS device).
+Engine mapping: the local `browser` enum maps to BrowserStack's identifiers — `chromium`→`playwright-chromium`, `firefox`→`playwright-firefox`, `webkit`→`playwright-webkit`, `chrome`/`edge` pass through. **`webkit` on a desktop host is Playwright-WebKit on that OS, NOT Apple Safari** — real Safari requires `browser_stack_device` (a real iOS device).
 
 > **Hazard — UA cannot prove the engine.** Playwright-WebKit on a Mac host reports a Safari-flavoured UA (`Version/x Safari/605.1.15`, vendor `Apple Computer, Inc.`). To distinguish a real iOS device from desktop WebKit, check `navigator.platform === "iPhone"`, `navigator.maxTouchPoints > 0`, and `navigator.standalone`, not the UA string.
 
 Behavior notes: real devices boot slowly (first navigation can take 60–90s — handled with a longer connect + nav timeout automatically); the BrowserStack-side `idleTimeout` is set to its 300s max so a session survives gaps between calls.
 
-**Local URLs (`browserStackLocal`).** The MCP never constrains the host you navigate to — you pass any URL in `url` / `navigate`, so switching between `bs-local.com`, a wildcard dev domain, etc. is purely the URL string, no code or config change. What decides whether a private URL actually resolves is two things outside the tool:
+**Local URLs (`browser_stack_local`).** The MCP never constrains the host you navigate to — you pass any URL in `url` / `navigate`, so switching between `bs-local.com`, a wildcard dev domain, etc. is purely the URL string, no code or config change. What decides whether a private URL actually resolves is two things outside the tool:
 - **The host must resolve from the MCP machine.** The `browserstack-local` daemon runs where the MCP process runs (e.g. inside WSL, not the Windows host), and it resolves the hostname locally before connecting. A custom name must resolve there — add it to that box's `/etc/hosts` / resolver.
 - **On real iOS, the `.localhost` TLD is not tunnel-routable.** iOS Safari treats `*.localhost` as loopback (RFC 6761) and never sends it through the tunnel, so a real-device session cannot reach `foo.localhost`. Use a public host that resolves to loopback instead: BrowserStack's `bs-local.com` (apex only — no subdomains, no wildcard; `*.bs-local.com` does not resolve), or a wildcard dev domain you control (`*.dev.example.com → 127.0.0.1`, which preserves per-subdomain vhosts). Prefer a domain you own over third-party convenience domains (`lvh.me`, `nip.io`): whoever controls that domain controls its resolution, and with the tunnel that can silently redirect "local" traffic.
 - **Host-sensitive apps need to accept the alternate `Host`.** WordPress, for example, pins a canonical host in `siteurl`/`home` and will 301-redirect the device back to it (and emit absolute asset URLs against it) unless the install is told to adopt the incoming `Host` (dev-only `WP_HOME`/`WP_SITEURL` derived from `$_SERVER['HTTP_HOST']`).
 
-> **Hazard — real Android is NOT supported.** A real Android device (`browserStackDevice` of a non-iOS device) allocates on BrowserStack but the Playwright endpoint it serves cannot be consumed: `connect()` → "Malformed endpoint", `connectOverCDP()` → "Browser.getVersion: undefined". This reproduces with BrowserStack's OWN `browserstack-node-sdk`, so it is a BrowserStack-side issue, not a browser-mcp bug (real iOS and desktop both work fine on the same path). Use a desktop OS or a real iOS device; do not attempt real Android until BrowserStack resolves it.
+> **Hazard — real Android is NOT supported.** A real Android device (`browser_stack_device` of a non-iOS device) allocates on BrowserStack but the Playwright endpoint it serves cannot be consumed: `connect()` → "Malformed endpoint", `connectOverCDP()` → "Browser.getVersion: undefined". This reproduces with BrowserStack's OWN `browserstack-node-sdk`, so it is a BrowserStack-side issue, not a browser-mcp bug (real iOS and desktop both work fine on the same path). Use a desktop OS or a real iOS device; do not attempt real Android until BrowserStack resolves it.
 
-> **Hazard — file uploads on a real iOS device.** `upload_file` (Playwright `setInputFiles`) injects a file into an `<input>` and works on a real device, but it bypasses the tap / user activation entirely. `click_to_upload` does NOT work on real iOS — Apple Safari surfaces no file-chooser event to automation (the picker is a native OS action sheet), so it fast-fails with a clear message. To verify a genuine tap would land on the upload control (the z-index / overlay / mispositioned-input class of bug), use `hit_test` (`verdict.tapWouldHitFileInput`). To actually select a file through the native sheet, use BrowserStack Live (manual) — it is not automatable via this stack.
+> **Hazard — file uploads on a real iOS device.** `upload_file` with `via: "input"` (Playwright `setInputFiles`) injects a file into an `<input>` and works on a real device, but it bypasses the tap / user activation entirely. `via: "click"` does NOT work on real iOS — Apple Safari surfaces no file-chooser event to automation (the picker is a native OS action sheet), so it fast-fails with a clear message. To verify a genuine tap would land on the upload control (the z-index / overlay / mispositioned-input class of bug), use `hit_test` (`verdict.tap_would_hit_file_input`). To actually select a file through the native sheet, use BrowserStack Live (manual) — it is not automatable via this stack.
 
-> **Hazard — `page.evaluate` on a real device.** BrowserStack real devices run a Selenium/WebDriver bridge, not true Playwright protocol, so `page.evaluate` marshalling differs from local: a **named** function receives no argument (use an arrow), an **object** arg arrives mangled (pass a JSON string, parse in-page), and a **non-string** return mangles (return a JSON string, parse host-side). `hit_test` is built this way and works on real iOS; other `dev` tools that evaluate a named function with an object arg + object return (`dom_query`, `dom_snapshot`, `accessibility_snapshot`, `list_interactive_elements`, `schema_extract`) may return empty/garbled data on real devices — prefer them on desktop/local until hardened.
+> **Hazard — `page.evaluate` on a real device.** BrowserStack real devices run a Selenium/WebDriver bridge, not true Playwright protocol, so `page.evaluate` marshalling differs from local: a **named** function receives no argument (use an arrow), an **object** arg arrives mangled (pass a JSON string, parse in-page), and a **non-string** return mangles (return a JSON string, parse host-side). `hit_test` is built this way and works on real iOS; other `dev` tools that evaluate a named function with an object arg + object return (`dom_query`, `dom_snapshot`, `accessibility_snapshot`, `list_interactive_elements`, `page_metadata`) may return empty/garbled data on real devices — prefer them on desktop/local until hardened.
 
 ## Surfaces {#surfaces}
 
-Surface granularity is **per contract**, not per tool. Tools that share a contract (e.g. all four compare tools share the mask contract) point to one section. Tools without a contract entry are routine — see § Command index.
+Surface granularity is **per contract**, not per tool. Tools that share a contract (e.g. `compare`, `align_elements` and `design_audit` share the mask contract) point to one section. Tools without a contract entry are routine — see § Command index.
 
-### compare_element {#surface-compare-element}
+### compare {#surface-compare}
 
 **Produced by:** `dev` plugin.
 
-**Authoritative for:** live ↔ reference PNG comparison anchored on a CSS selector. Crop window auto-derived from `getBoundingClientRect() + padding` (default 50px). Masking, alignment, coverage reporting all flow through this tool.
+**Authoritative for:** the pixel diff of two sides, `actual` (what you check) and `expected` (what it should match), each a PNG (`{ image }`) or a live page (`url`, `session_id` or `tab_id`, captured as the window, an element with `padding`, a page clip or the full page). Covers a page against a design, staging against production, a static build against the CMS, and two screenshots. Masking, alignment, coverage reporting all flow through this tool.
 
-**Not authoritative for:** full-page comparisons (use `compare_screenshot`); CSS-property comparisons (use `design_compare`); element-level cross-reference of clusters (use `design_audit`).
+**Not authoritative for:** CSS-property comparisons (use `design_audit` or `computed_styles`); element-level cross-reference of diff areas to elements with property mismatches (use `design_audit`); per-element pixel shifts (use `align_elements`).
 
-**Coordinate frame:** HTML viewport / image-pixel (1:1). All inputs (`ignoreRegions`, `alignOn.referenceRect`) and outputs (cluster bboxes, mask region rects) live here.
+**Coordinate frame:** captures and clips are page px; `ignore_regions`, `anchor.*_rect` and `diff_areas` are image px (§ Coordinate spaces).
+
+**Result (`content[0]`, JSON):** `match`, `score`, `diff_percent`, `mismatched_pixels`, `total_pixels`, `max_diff_percent`, `mode`, `threshold`, `size_difference?`, `transparency?`, `actual` and `expected` (the side: `source` `"image"` or `"page"`, `image` or `url`, `capture` file, `width`, `height`, `area`, `page_x`, `page_y`, `match_count?`, `frame_selector?`, `session_id` and `tab_id` for a session page), `expected_offset?`, `diff_origin?`, `mask?` (`regions`, `coverage_percent`), `diff_image`, `diff_preview` (left out with `summary_only`), `diff_areas` (largest first, in diff-image px, each with `actual_elements` / `expected_elements` on live sides unless `summary_only`). Notes (a capture still animating, a navigation, a one-shot browser closing, the mask coverage notes) follow as text parts.
 
 **Common misreads:**
-- *Score reads `Diff: 5%` but `design_audit` reports 0.95* — those are inverse conventions on the same underlying number. `compare_element` reports diff-percent (lower better); `design_audit` reports `visualScore` (higher better). Both are correct.
-- *Mask covers most of the crop; score is 99%* — see § Mask contract › mask coverage trap. Re-run unmasked to get the honest score.
-- *`alignOn.referenceRect` taken from a non-viewport coordinate frame* — see § Alignment contract › coordinate frame mismatch. Convert first or use `alignTo` for the element-relative shortcut.
-- *Crop region exceeds reference image bounds* — pass `boundsHandling: "intersect"` to clamp, or use `alignTo`/`alignOn` to shift the reference origin.
+- *`diff_percent` is 5 but `design_audit` shows `visual.score` 0.95*: the same number in the two conventions. `score` is `1 - diff_percent/100` (higher is better), and every tool reports both.
+- *Mask covers most of the area; score is 99%*: see § Mask contract › mask coverage trap. Re-run unmasked to get the honest score.
+- *`anchor.*_rect` taken from a non-image coordinate frame*: see § Alignment contract › coordinate frame mismatch. Convert first or use `align: "center"` / a selector anchor.
+- *Sizes differ and the score is low*: pixels only one image has count as mismatched (`size_difference` says how many). Make the two captures cover the same area: pass the same `viewport` to both live sides, capture a clip or `selector` on each, or set `crop_to_other_side` on an image that is a capture of the whole page.
+- *A transparent design export always matches*: see § Transparency contract.
+- *Two sides on one tab*: an error. Open the second page in another tab (`tabs` open) or another session.
 
 ### align_elements {#surface-align-elements}
 
 **Produced by:** `dev` plugin.
 
-**Authoritative for:** per-element pixel-shift measurement against a reference PNG. For each candidate element, finds the integer (dx, dy) such that `transform: translate(dx, dy)` makes the live element's pixels best match the reference, then optionally applies the transforms and captures an aligned screenshot for visual confirmation. Discovers candidates from baseline diff clusters when `selectors` is omitted; tags candidates with a transient `data-align-id` attribute that's stripped before the tool returns.
+**Authoritative for:** per-element pixel-shift measurement of `actual`'s page against `expected`. For each candidate element, finds the integer (dx, dy) such that `transform: translate(dx, dy)` makes the live element's pixels best match `expected`, then optionally applies the transforms (`apply_transform`, default true) and captures `actual` again for an aligned diff. `actual` has to be a live page, captured as the window, a clip or the full page; one element (`selector`) is an error, because the capture area would move with it. `expected` is a PNG or a live page, as in `compare`. Discovers candidates from baseline diff areas inside `scope` when `selectors` is omitted; tags candidates with a transient `data-align-id` attribute that's stripped before the tool returns.
 
-**Not authoritative for:** percentage-style match scoring (use `compare_element` / `compare_screenshot` / `design_audit` — `align_elements` reports per-pixel SAD, not pixelmatch percent over the whole crop); CSS-property comparisons (use `design_compare`); shifts that aren't pure 2D translations (`scale`, `rotate`, content swaps — see `classification` below).
+**Not authoritative for:** percentage-style match scoring (use `compare` / `design_audit`; `align_elements` reports per-pixel SAD per element, plus `baseline` and `aligned` diffs in `compare`'s fields); CSS-property comparisons (use `design_audit`); shifts that aren't pure 2D translations (`scale`, `rotate`, content swaps — see `classification` below).
 
-**Coordinate frame:** HTML viewport / image-pixel (1:1). Live screenshot and reference must have matching dimensions; tool errors out otherwise. Returned `delta.x` / `delta.y` are integer pixel offsets in this frame.
+**Coordinate frame:** captures are page px; `elements[].bbox` is in `actual`'s image px. The two images may differ in size; the baseline and aligned diffs use `compare`'s scoring. Returned `delta.x` / `delta.y` are integer pixel offsets in image px.
 
-**Search strategy:** the per-element search radius is derived from baseline diff cluster geometry (a 12px-tall red strip can't imply more than ~12px of vertical shift). Default floor 3px, ceiling 60px, auto-grows once if the first pass hits the radius edge. Override with `refineRadius` (floor) and `maxRadius` (ceiling). Score metric is RGB-channel SAD; alpha is ignored.
+**Search strategy:** the per-element search radius is derived from baseline diff area geometry (a 12px-tall red strip can't imply more than ~12px of vertical shift). Default floor 3px, ceiling 60px, auto-grows once if the first pass hits the radius edge. Override with `refine_radius` (floor) and `max_radius` (ceiling). Score metric is RGB-channel SAD; alpha is ignored.
 
 **Classification.** Each candidate is classified into exactly one of:
 
-- `translation` — clear unique minimum, improvement ≥ `minImprovement` (default 0.005). Transform applied per-element.
-- `rigid-with-parent` — this element's delta matches a sibling group's delta within `uniformityTolerance`. The tool finds the lowest common ancestor inside `scope`, applies the shift there, and zeroes the per-element transform. The per-element delta is preserved in the report for diagnostic clarity. LCA is never `body` or `documentElement` — those are skipped to avoid moving content outside the candidate set.
-- `content-change` — element diffs but no translation reduces the diff. The element's pixels differ in kind (text content, color, image swap), not position. `align_elements` cannot fix this — switch to `compare_element` or `computed_styles`.
+- `translation`: clear unique minimum, improvement ≥ `min_improvement` (default 0.005). Transform applied per-element.
+- `rigid-with-parent`: this element's delta matches a sibling group's delta within `uniformity_tolerance`. The tool finds the lowest common ancestor inside `scope`, applies the shift there, and zeroes the per-element transform. The per-element delta is preserved in the report for diagnostic clarity (`committed_at` names the ancestor). LCA is never `body` or `documentElement` — those are skipped to avoid moving content outside the candidate set.
+- `content-change`: element diffs but no translation reduces the diff. The element's pixels differ in kind (text content, color, image swap), not position. `align_elements` cannot fix this — switch to `compare` or `computed_styles`.
 - `size-mismatch` — template / reference crop has zero area or shape mismatch beyond what `translate` can correct. Translation alone cannot align; investigate via `computed_styles`.
 - `ambiguous` — a competing minimum within 1.1× of the best score sits ≥ 4px away. Typical of repetitive UI (grid items, lists). The tool reports the best of the tied set; the agent should disambiguate by sibling index or by passing an explicit `selectors` list.
 - `no-clusters` — no diff in this element's region; already aligned.
 
+**Result (`content[0]`, JSON):** `candidates`, `baseline` and `aligned` (`compare`'s diff fields; `aligned` is `null` when no transform was applied), `counts` per class, `parent_transforms`, `elements` (each with `element`, `bbox`, `delta`, `search_radius`, `baseline_score`, `aligned_score`, `improvement`, `classification`, `warnings`, `committed_at`; with `summary_only`, the 8 most interesting), `actual`, `expected`, `images` (`before`, `diff_before`, `after`, `diff_after`). `images.after` and `images.diff_after` are present only when `apply_transform` is on and at least one transform was applied.
+
 **Common misreads:**
 - *Recovered delta is sign-flipped from "what I shifted in the live page"* — by design. The reported delta is the *correction* needed to align live → reference. If a build bug shifts the live element +12px right vs the reference, `align_elements` reports `dx: -12` (the transform needed to undo it).
-- *`scope` includes elements outside the page region of interest* — candidates that intersect any baseline cluster anywhere inside `scope` get tagged. Narrow `scope` to a meaningful container (`<main>`, a section selector) when whole-`body` discovery surfaces noise.
-- *`applyTransform: true` left visible CSS on the page after the call* — the tool strips `data-align-id` attributes at the end, but transforms persist on the live DOM (intentionally — that's the visual-confirmation channel). If you re-use the same session for further tools, navigate away or hard-reload to clear the inline styles.
-- *Image dimensions don't match (hard error)* — same as `compare_screenshot`: viewport must equal reference dimensions. The tool defaults `viewport` to the reference's WxH so this only trips when the agent overrode `viewport` explicitly.
+- *`scope` includes elements outside the page region of interest*: candidates that intersect any baseline diff area anywhere inside `scope` get tagged. Narrow `scope` to a meaningful container (`<main>`, a section selector) when whole-`body` discovery surfaces noise.
+- *`apply_transform: true` left visible CSS on the page after the call*: the tool strips `data-align-id` attributes at the end, but transforms persist on the live DOM (intentionally — that's the visual-confirmation channel), and a note says so for a session's page. If you re-use the same session for further tools, reload the page to clear the inline styles.
 - *Mask flags moved the score but not the deltas* — masks are applied to the SCORING images only, never to the live page or the saved "before" PNG. The masks influence which pixels SAD considers, not where the search happens.
 
-**Mask contract:** identical to `compare_element` — `ignoreImages`, `ignoreBackgrounds`, `ignoreAllImages`, `ignoreText`, `ignoreElements`, `ignoreRegions`. The mask-coverage trap (§ Mask contract) applies: heavily-masked candidates may report spuriously high `improvement`. The tool does not currently emit a coverage warning specific to `align_elements`; check the saved diff PNGs.
+**Mask contract:** identical to `compare`: the mask fields on each live side, and `ignore_regions`. The mask-coverage trap (§ Mask contract) applies: heavily-masked candidates may report spuriously high `improvement`. The tool does not emit a coverage note; check the saved diff PNGs.
 
-**Output artefacts:** `align-before-*.png` (initial screenshot, no transforms), `align-diff-before-*.png` (baseline diff), `align-after-*.png` (post-transform screenshot, present only when `applyTransform: true` and at least one delta was non-zero), `align-diff-after-*.png` (final diff against reference).
-
-### compare_screenshot {#surface-compare-screenshot}
-
-**Produced by:** `dev` plugin.
-
-**Authoritative for:** full-viewport (or `startY`/`endY` / `startX`/`endX`-clipped) live ↔ reference PNG comparison, no selector. Mask contract identical to `compare_element`.
-
-**Not authoritative for:** element-anchored crops (use `compare_element`); CSS-property comparisons (use `design_compare`).
-
-**Coordinate frame:** HTML viewport / image-pixel.
-
-**Common misreads:**
-- *"Image dimensions don't match" hard error* — viewport doesn't match the reference image's WxH. The tool requires equal dims; resize the reference, or use `compare_element` if you only care about a region.
-- Same score-convention and mask-coverage-trap misreads as `compare_element`.
-
-### visual_diff {#surface-visual-diff}
-
-**Produced by:** `dev` plugin.
-
-**Authoritative for:** pixelmatch between two static PNGs, no browser launched. Optional `crop: true` auto-crops to the smaller of the two when dimensions differ. Useful as the final step in a manual capture-then-compare flow.
-
-**Not authoritative for:** anything requiring live page state. No mask flags — preprocess the PNGs externally if you need masking.
-
-**Coordinate frame:** image-pixel only.
-
-**Common misreads:**
-- *Used to verify a live page change* — `visual_diff` doesn't navigate. Use `compare_screenshot` or `compare_element` for live URL → reference flows.
+**Output artefacts:** `images.before` (the initial capture, no transforms), `diff_before` (baseline diff), `after` (post-transform capture), `diff_after` (final diff against `expected`).
 
 ### design_audit {#surface-design-audit}
 
@@ -477,36 +473,39 @@ Surface granularity is **per contract**, not per tool. Tools that share a contra
 
 **Mode:** none required. `design_audit` does **not** gate on a mode — it runs against any URL the live browser context can reach. It's commonly used inside a session that opted into `wordpress` mode (so authenticated WP admin pages render), but that's a session-context choice, not a tool gate. There is no `design` mode; the design-compare plugin registers tools, not modes.
 
-**Authoritative for:** end-to-end design compliance check. Runs `design_compare` (CSS property comparison) + visual diff + cross-references diff clusters back to named elements. Output groups clusters as `explained` (overlap an element with property mismatches), `excluded` (overlap a `knownExclusions` selector), or `unexplained`. `coverageManifest` enables element/property coverage stats.
+**Authoritative for:** end-to-end design compliance check in one call. The CSS checks (`elements`, `layout`) compare each element's computed styles with the design's values: numeric values with a px `tolerance` (default 0.5, capped at 2; the capped value is echoed in the result), colors normalized, font families by their primary font (the first family of the stack), `::before` / `::after` through `pseudo_elements`, `expected_tag` / `expected_text` to confirm a selector hit the right element, `layout.gaps` and `layout.containment`. With `expected` (a design PNG, or a live page such as a `file://` HTML export) it also captures `actual`, pixel-diffs it with `expected`, and cross-references diff areas back to the named elements. Output groups diff areas as `explained` (overlap an element with property mismatches), `excluded` (overlap a `known_exclusions` selector), or `unexplained`. `coverage_manifest` enables element/property coverage stats. Without `expected`, only the CSS and layout checks run, and the diff options and capture fields on `actual` are an error.
 
-**Not authoritative for:** raw pixelmatch (use `compare_screenshot`); element-cropped comparison (use `compare_element`); arbitrary CSS-property check without a design spec (use `computed_styles`).
+**Not authoritative for:** a plain pixel diff (use `compare`); arbitrary CSS-property check without a design spec (use `computed_styles`).
 
-**Coordinate frame:** HTML viewport. Element bboxes are reported relative to `rootSelector.boundingBox()` (subtracted) for cluster-cross-reference.
+**Sides:** `actual` is the audited page and has to be live (`url`, `session_id` or `tab_id`); an `image` there is an error. `selector` is the root element, and `padding` grows or shrinks its captured box. Element boxes and `known_exclusions` boxes are placed in the captured image from the image's own page position, so they move with the left and top padding. `expected` is `{ image }` or a live page with the same fields as `actual`. A one-shot `actual` that captures the window takes the `expected` image's size as its page size; a live `expected` has its own `viewport` (default 1440x900), so pass the same size on both sides.
 
-**Common misreads:**
-- *Looking for `ignoreElements` / `ignoreText` / `ignoreRegions`* — `design_audit` doesn't have them. The analogue is `hideSelectors` (pre-screenshot suppression) and `knownExclusions` (post-hoc cluster classification, no visual effect).
-- *`hiddenArea` value used as a fraction* — it's a percentage (1 decimal). Comparing against `0.25` reads it as a quarter of a percent; consumers gating on it should compare against `25`.
-- *Cluster cross-reference shows `unexplained` after a fix* — `design_compare` ran before the fix; re-run `design_audit` after the fix and the cluster classification will update.
-- *Animation race not caught despite `freezeAnimations: true`* — this flag is `design_audit`-only. If both sides are loaded (e.g. `referenceUrl` for the reference), the flag injects on both. For `compare_*` tools, see § Mask contract › race on animation for the manual workaround.
-- *Score trusted while `summary.fontsNotLoaded` is set* — `design_audit` waits for font loads on the live page (after `actions`) and on the `referenceUrl` page before it measures or captures. `summary.fontsNotLoaded.live` / `.reference` list the faces that failed (`failed`), the font requests behind them with the reason (`failedRequests`, e.g. `HTTP 404` or `net::ERR_ACCESS_DENIED` for a `file:` font outside `BROWSER_MCP_FILE_ROOT`), and `waitedMs`. Text in a failed face renders in a fallback font, so the score and clusters for that side don't describe the design. The field is absent when every requested face loaded.
-- *Score trusted while `summary.transparency` is set* — the reference (or the capture) had translucent pixels, which were compared over the other image's pixels unless `background` was passed. See § Transparency contract.
-- *`error` instead of a diff* — the result is `{error, designCompare}` with no `visualDiff` when `rootSelector` matches nothing, the reference page doesn't load, or a font is still loading after 10 s on either page (`fontsNotLoaded.*.pending`). A live page that doesn't load returns the navigation error alone.
+**Coordinate frame:** captures are page px. `elements[].bounding_box` is page px; element boxes are matched to diff areas after subtracting the capture's `page_x` / `page_y`.
 
-### design_compare {#surface-design-compare}
-
-**Produced by:** `design-compare` plugin.
-
-**Authoritative for:** CSS-property comparison live ↔ design spec. Tolerant numeric comparison (px tolerance, max 2px cap), color normalization, font-family primary comparison (parses fallback stack), pseudo-element support. No screenshots taken.
-
-**Not authoritative for:** visual / pixel comparison (`design_audit` runs `design_compare` + visual; or use `compare_*` tools); coordinate-based checks beyond `bbox.width` / `bbox.height` (use `evaluate_script` for `getBoundingClientRect()`).
-
-**Coordinate frame:** none — compares CSS values, not coordinates.
+**Result (`content[0]`, JSON):** `url`, `session_id` / `tab_id` for a session page, `viewport`, `tolerance`, `summary` (`total_elements`, `elements_found`, `total_properties`, `property_matches`, `property_mismatches`, `layout_checks`, `layout_passed`, `layout_failed`, `fonts_not_loaded`), `elements` (each with `match_count`, `bounding_box`, per-property results, `pseudo_elements`, `font_warnings`, `tag_mismatch`, `text_mismatch`), `layout`, `coverage`, and with `expected` a `visual` block: `compare`'s diff fields, `actual`, `expected`, `mask`, `hidden_area_percent`, `explained_areas`, `excluded_areas`, `unexplained_areas`, `diff_areas` (each with `status`, `overlaps_elements`, `mismatches`, and for `unexplained` areas `center_stack`, `intersecting`, `container_hint` and a `note`). Notes (navigation, action stops, assertions, fonts, unsettled captures, a one-shot browser kept as a session) follow the JSON as text parts; with `result_path` they are in the file after the JSON, and the line ends with "The file has N notes after the result."
 
 **Common misreads:**
-- *Tolerance "2px" was passed but a 4px delta is reported as match* — tolerance silently caps at 2px (anti-gaming). The capped value is echoed in the output.
-- *Font-family test fails despite the same font* — the comparison parses primary font from fallback stacks via `parseFontStack`. If both sides use the same primary, it matches. For exact-string match, pre-normalize.
-- *Position / displacement changes don't move the result* — `design_compare` checks the property list you supplied; if `transform` isn't in the list, displacement is invisible. Use `design_audit`'s visual phase for positional verification.
-- *Sizes read from a fallback font* — `design_compare` waits for font loads (after `actions`) before it measures. `summary.fontsNotLoaded` lists the faces that failed or were still loading after 10 s (`failed`, `pending`, `failedRequests` with the reason); bounding boxes of text set in them come from a fallback font. An element's `fontWarnings` names a family in its stack that has a declared face, matching the element's weight and style, that didn't load.
+- *Looking for `ignore_*` masks*: they sit on each live side (`actual.ignore_text`, ...), as in `compare`. `hide_selectors` (pre-capture suppression) and `known_exclusions` (post-hoc classification, no visual effect) are the design_audit-only routes.
+- *`visual.hidden_area_percent` used as a fraction*: it's a percentage (1 decimal). Comparing against `0.25` reads it as a quarter of a percent; consumers gating on it should compare against `25`.
+- *Diff area shows `unexplained` after a fix*: re-run `design_audit` after the fix and the classification will update.
+- *Animation race not caught despite `freeze_animations: true`*: the flag pauses animations on both live pages (`actual` and a live `expected`) before the actions, and is undone when the call ends. For `compare`, see § Mask contract › race on animation for the manual workaround.
+- *Score trusted while `summary.fonts_not_loaded` is set*: `design_audit` waits for font loads on the actual page (after `actions`) and on a live `expected` before it measures or captures. `summary.fonts_not_loaded.actual` / `.expected` list the faces that failed (`failed`), the faces still loading after 10 s (`pending`), the font requests behind failures with the reason (`failed_requests`, e.g. `HTTP 404` or `net::ERR_ACCESS_DENIED` for a `file:` font outside `BROWSER_MCP_FILE_ROOT`), and `waited_ms`. Text in a failed face renders in a fallback font, so the sizes and the score for that side don't describe the design. An element's `font_warnings` names a family in its stack that has a declared face, matching the element's weight and style, that didn't load. The field is absent when every requested face loaded.
+- *Score trusted while `visual.transparency` is set*: the design (or the capture) had translucent pixels, which were compared over the other image's pixels unless `background` was passed. See § Transparency contract.
+- *`visual.error` instead of a diff*: `visual` is `{ error }` when the root matches nothing, a font is still loading after 10 s, or `expected` can't be loaded or captured. The CSS results stay in the result. A live page that doesn't load fails the call with the navigation error instead.
+- *Tolerance "2px" was passed but a 4px delta is reported as match*: `tolerance` caps at 2px (anti-gaming). The capped value is echoed in the output.
+- *Font-family test fails despite the same font*: the comparison takes the primary font of each stack. If both sides use the same primary, it matches. For exact-string match, pre-normalize.
+- *Position / displacement changes don't move the CSS results*: `elements` checks the property list you supplied; if `transform` isn't in the list, displacement is invisible. Use the visual diff (pass `expected`) for positional verification.
+
+### wp-gutenberg_screenshot_block {#surface-screenshot-block}
+
+**Produced by:** `wp-gutenberg` plugin.
+
+**Authoritative for:** capturing one block in the editor and/or on the frontend, and with `expected` (a PNG, or a live page such as a static build or another site) pixel-diffing the frontend capture against it. The frontend capture is the `actual` side; `expected` is a side as in `compare`, and it can't be the tab the tool works in. `context` defaults to `"editor"`, or `"frontend"` with `expected`. `block_anchor` finds the block by its anchor attribute, `frontend_selector` points at it on the frontend, `frontend_padding` (a number or `{ top, right, bottom, left }`, negative values shrink the box) needs `frontend_crop: true`. The diff options are `compare`'s.
+
+**Result (`content[0]`, JSON):** `{ post_id, block_name, client_id, editor?: { screenshot, screenshot_preview?, area: "block" | "window" }, frontend?: { url, screenshot, screenshot_preview?, area: "block" | "full_page", matched_by?, match_count?, width, height, page_x, page_y } }`, plus with `expected` `compare`'s diff fields, `expected` (the side), `mask?`, `diff_image`, `diff_preview` and `diff_areas`.
+
+**Common misreads:**
+- *The diff is bad because the two pages are different widths*: `viewport` defaults to 1440x900 and isn't derived from `expected`. When `expected` is a PNG cropped to the block, pass the design frame's width as `viewport`.
+- *The block wasn't found on the frontend*: with `expected`, that is an error; without it, the whole page is captured and a note says so. Pass `frontend_selector`.
 
 ### accessibility_snapshot {#surface-accessibility-snapshot}
 
@@ -514,13 +513,14 @@ Surface granularity is **per contract**, not per tool. Tools that share a contra
 
 **Authoritative for:** the accessibility tree (roles, names, values) of a page or a CSS-scoped subtree, plus a small fixed set of structural a11y asserts.
 
-**Not authoritative for:** a full WCAG audit. The `assertRules` enum is exactly 6 hand-rolled checks: `section-has-name`, `details-summary-has-heading`, `region-has-roledescription`, `button-has-name`, `img-has-alt`, `form-control-has-label`. Color-contrast, focus-order, ARIA-state, nested-interactive, landmark-uniqueness, page-has-heading-one, and the rest of WCAG 2.x/2.2 are **not covered** — use `axe_audit` for those. Tool is ephemeral-only today (no `session_id`); to run it against an authed page, route through `evaluate_script({session_id, script: "..."})` or use `axe_audit` (session-aware).
+**Not authoritative for:** a full WCAG audit. The `assert_rules` enum is exactly 6 hand-rolled checks: `section-has-name`, `details-summary-has-heading`, `region-has-roledescription`, `button-has-name`, `img-has-alt`, `form-control-has-label`. Color-contrast, focus-order, ARIA-state, nested-interactive, landmark-uniqueness, page-has-heading-one, and the rest of WCAG 2.x/2.2 are **not covered** — use `axe_audit` for those. To run it against an authed page, pass `session_id` or `tab_id` like any page tool.
+
+**Result (`content[0]`, JSON):** `tree` (nodes use `described_by`), `iframes` (each laid-out iframe's own tree, on a whole-page snapshot), `rules: { passed, failed, results }` with `assert_rules`, and with `summary_only` `summary: { root_role, total_nodes, max_depth, by_role, heading_count, landmark_count, named_node_count }` instead of the tree. With `scope`, the tree and the rules cover that element; without it, the rules run inside `body`. `skip_tree: true` returns the rules alone.
 
 **Coordinate frame:** none — pure ARIA tree + selector-based fail reports.
 
 **Common misreads:**
-- *"`assertRules` passed, page must be a11y-clean"* — the 6 rules are a thin slice. Run `axe_audit` for the full picture.
-- *"`accessibility_snapshot({session_id})` ignored my session"* — `session_id` is dropped by the schema (no field). Use `axe_audit` for session-aware audits.
+- *"`assert_rules` passed, page must be a11y-clean"*: the 6 rules are a thin slice. Run `axe_audit` for the full picture.
 
 ### axe_audit {#surface-axe-audit}
 
@@ -528,28 +528,28 @@ Surface granularity is **per contract**, not per tool. Tools that share a contra
 
 **Authoritative for:** running an axe-core accessibility audit (WCAG 2.0/2.1/2.2 A+AA + best-practice + experimental tags). Returns structured `violations`, `passes`, `incomplete`, `inapplicable` per the axe-core result schema, plus a summary block with impact counts.
 
-**Not authoritative for:** rule semantics or fix recipes — those live in axe-core's [rule descriptions](https://github.com/dequelabs/axe-core/blob/develop/doc/rule-descriptions.md). Tool returns rule IDs + `helpUrl`s; consult axe-core docs for what each rule checks and how to remediate.
+**Not authoritative for:** rule semantics or fix recipes — those live in axe-core's [rule descriptions](https://github.com/dequelabs/axe-core/blob/develop/doc/rule-descriptions.md). Tool returns rule IDs + `help_url`s; consult axe-core docs for what each rule checks and how to remediate.
 
 **Coordinate frame:** DOM selectors only. Each violation node's `target` is an array of CSS selectors (axe's standard shape).
 
 **Usage:**
 
-- **Audit a public URL (ephemeral):** `axe_audit({ url: "https://example.com" })` — default tags (`wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `best-practice`). Returns violations + incomplete by default.
+- **Audit a public URL (one-shot):** `axe_audit({ url: "https://example.com" })` — default tags (`wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `best-practice`). Returns violations + incomplete by default.
 - **Audit a logged-in page:** `open_session` first, then `axe_audit({ session_id })` with `url` omitted — runs against the session's current page so cookies / WP-admin nonces / authed state flow through. The supported path for any audit that needs auth.
-- **Scope to a subtree:** `axe_audit({ session_id, include: ["#main-content"], exclude: [".third-party-widget"] })`.
+- **Scope to a subtree:** `axe_audit({ session_id, include: ["#main-content"], exclude: [".third-party-widget"] })`. `include` and `exclude` are CSS only, because axe-core reads them.
 - **Run a specific rule set:** `axe_audit({ session_id, rules: ["color-contrast", "label", "button-name"] })`. Overrides `tags` when both are set.
 - **Only WCAG 2.2 AA:** `axe_audit({ session_id, tags: ["wcag22aa"] })`.
-- **Compact response:** `axe_audit({ session_id, summaryOnly: true })` returns counts + impact breakdown without per-violation node detail. Useful for CI gates that just need pass/fail.
-- **Include passes for evidence:** `axe_audit({ session_id, resultTypes: ["violations", "passes"] })`. Defaults to `["violations", "incomplete"]`.
+- **Compact response:** `axe_audit({ session_id, summary_only: true })` returns `{ summary }`, counts + impact breakdown without per-violation node detail. Useful for CI gates that just need pass/fail.
+- **Include passes for evidence:** `axe_audit({ session_id, result_types: ["violations", "passes"] })`. Defaults to `["violations", "incomplete"]`.
 
 **Response shape (top-level):**
-- `summary`: `{ url, timestamp, counts: {violations, passes, incomplete, inapplicable}, violationsByImpact: {critical, serious, moderate, minor}, testEngine }`.
-- `violations` / `incomplete` / `passes` / `inapplicable` (only the ones in `resultTypes`): array of `{ id, impact, tags, help, helpUrl, nodes: [{ target, html, failureSummary }] }`. `target` is the array of CSS selectors axe emits — pass any element into `dom_query` / `compare_element` to inspect further.
+- `summary`: `{ url, timestamp, counts: {violations, passes, incomplete, inapplicable}, violations_by_impact: {critical, serious, moderate, minor}, test_engine }`.
+- `violations` / `incomplete` / `passes` / `inapplicable` (only the ones in `result_types`): array of `{ id, impact, tags, help, help_url, nodes: [{ target, html, failure_summary }] }`. `target` is the array of CSS selectors axe emits — pass any element into `dom_query` / `compare` to inspect further.
 
 **Common misreads:**
 - *"`incomplete` results count as passes"* — `incomplete` means axe couldn't determine pass/fail (e.g. cross-origin iframe, color-contrast on a gradient background). Triage these as failures-unless-proven-otherwise, not as silent passes.
-- *"`disableRules` suppressed a rule but it's still in `violations`"* — `disableRules` is applied after `tags`/`rules` selection. If the rule is also in your explicit `rules` array, list it only in `rules` or only in `disableRules`, not both.
-- *"axe found color-contrast issues my external tool didn't"* — axe-core's color-contrast rule reads computed styles, so a different background derived from a parent gradient or pseudo-element can give different answers than tools that screenshot the rendered pixels. Both can be right; cross-check with `element_screenshot` if in doubt.
+- *"`disable_rules` suppressed a rule but it's still in `violations`"*: `disable_rules` is applied after `tags`/`rules` selection. If the rule is also in your explicit `rules` array, list it only in `rules` or only in `disable_rules`, not both.
+- *"axe found color-contrast issues my external tool didn't"*: axe-core's color-contrast rule reads computed styles, so a different background derived from a parent gradient or pseudo-element can give different answers than tools that screenshot the rendered pixels. Both can be right; cross-check with `screenshot` of the element if in doubt.
 
 ### list_modes {#surface-list-modes}
 
@@ -566,61 +566,61 @@ Surface granularity is **per contract**, not per tool. Tools that share a contra
 
 ## When sources disagree {#when-sources-disagree}
 
-When two sources of truth (live page state, reference image, design spec, prior comparison output) point at different answers, the precedence rule for picking the right tool lives at § Cross-cutting concepts › [Compare-tool selection](#compare-tool-selection). Score-convention reconciliation (diff-percent vs `visualScore`) is in the same subsection. Phenomenon-level disagreements (mask trap, coordinate-frame drift, animation race) are catalogued under § Diagnosis.
+When two sources of truth (live page state, reference image, design spec, prior comparison output) point at different answers, the precedence rule for picking the right tool lives at § Cross-cutting concepts › [Compare-tool selection](#compare-tool-selection). The shared result convention (`score`, `diff_percent`, `match`) is in the same subsection. Phenomenon-level disagreements (mask trap, coordinate-frame drift, animation race) are catalogued under § Diagnosis.
 
 ## Common workflows {#workflows}
 
 ### Compare a built block to a design reference
 
-1. Source the design's expected properties (typically from a figexport-style `resolve_styles` output that produces `nodeNames`, `propertyCounts`, and per-element expected values).
+1. Source the design's expected properties (typically from a figexport-style `resolve_styles` output that produces `node_names`, `property_counts`, and per-element expected values).
 2. Build `elements: [{name, selector, expected}]` from those expected values.
-3. Invoke `design_audit({rootSelector, elements, referenceImage, hideSelectors?, knownExclusions?, coverageManifest?})`.
-4. Read `visualScore`, per-element results, and cluster cross-reference. Property mismatches surface in `elements[].results`; visual-only misses surface as `unexplained` clusters with `domHints`.
+3. Invoke `design_audit({actual: {url, selector}, expected: {image}, elements, hide_selectors?, known_exclusions?, coverage_manifest?, result_path?})`. Add `actual.padding` when the design frames more than the block's box (an open dropdown below it, say).
+4. Read `visual.score`, per-element results, and the diff areas. Property mismatches surface in `elements[].results`; visual-only misses surface as `unexplained` areas with `center_stack` and `container_hint`.
 
 ### Investigate a low score
 
-1. Inspect `Mask coverage: N.N%` on `compare_element`/`compare_screenshot` output. If high (and especially if both `ignoreAllImages` and `ignoreText` are active), the score may be a mask-coverage-trap artifact — re-run unmasked.
-2. Inspect `clusterAnnotations` — these tell you which DOM elements overlap each diff cluster.
-3. For positional claims, use `computed_styles` and `evaluate_script` to read `getBoundingClientRect()` directly on the live element. Reconcile against the design source value, accounting for coordinate-frame conversion (see § Coordinate spaces).
-4. If the live and reference agree on element position but the diff persists, look for sibling drivers (an element near the cited one that's actually causing the diff) — `clusterAnnotations` will name them.
+1. Inspect `mask.coverage_percent` on the `compare` output. If high (and especially if both `ignore_all_images` and `ignore_text` are active), the score may be a mask-coverage-trap artifact — re-run unmasked. Check `size_difference` too: pixels only one image has count as mismatched.
+2. Inspect `diff_areas[].actual_elements` and `expected_elements` — these tell you which DOM elements overlap each diff area on a live side.
+3. For positional claims, use `computed_styles` and `dom_query` (`fields: ["rect"]`, page px) to read the live element's geometry. Reconcile against the design source value, accounting for coordinate-frame conversion (see § Coordinate spaces).
+4. If the live and reference agree on element position but the diff persists, look for sibling drivers (an element near the cited one that's actually causing the diff) — `actual_elements` will name them.
 
 ### Measure how far off elements are from a reference
 
-1. Capture the reference PNG (or use one supplied by upstream tooling). Reference + viewport must agree on WxH.
-2. Invoke `align_elements({url, referenceImage, scope?})`. Default `scope` is `body`; narrow it to the relevant container to suppress noise from unrelated regions.
-3. Read the per-element table. `translation` rows give you the (dx, dy) correction. `rigid-with-parent` rows tell you the misalignment is a single-shift error at an ancestor; the report names the ancestor. `content-change` rows tell you the element's *content* differs (text, color, image swap) — `align_elements` can't help, switch tools.
-4. If `applyTransform: true` (the default), `align-after-*.png` shows the live page with the recovered transforms applied. Diff this against the reference to confirm; the tool's reported aligned-diff number is the same measurement.
-5. To investigate without disturbing the live DOM, pass `applyTransform: false`. The tool still computes deltas and saves the baseline diff; no transforms are applied to the page.
+1. Capture the reference PNG (or use one supplied by upstream tooling). The two images don't have to be the same size, but pixels only one has count against the score, so give the live page the reference's `viewport` (a one-shot `actual` that captures the window takes a PNG's size by default).
+2. Invoke `align_elements({actual: {url}, expected: {image}, scope?})`. Default `scope` is `body`; narrow it to the relevant container to suppress noise from unrelated regions.
+3. Read the per-element list. `translation` rows give you the (dx, dy) correction. `rigid-with-parent` rows tell you the misalignment is a single-shift error at an ancestor; `committed_at` names the ancestor. `content-change` rows tell you the element's *content* differs (text, color, image swap) — `align_elements` can't help, switch tools.
+4. If `apply_transform: true` (the default), `images.after` shows the live page with the recovered transforms applied. Diff this against the reference to confirm; `aligned` is the same measurement.
+5. To investigate without disturbing the live DOM, pass `apply_transform: false`. The tool still computes deltas and saves the baseline diff; no transforms are applied to the page.
 
 ### Open a persistent session for a multi-step flow
 
-1. `open_session({browser: "chromium", viewport: {...}})` → returns `session_id`.
-2. Pass `session_id` to every subsequent tool call.
+1. `open_session({browser: "chromium", viewport: {...}})` → returns `session_id` and `active_tab_id`.
+2. Pass `session_id` (or `tab_id`) to every subsequent tool call.
 3. `close_session({session_id})` when done. Sessions auto-touch on every call to keep them alive against the idle timeout.
 
 ### Hand off to a human for captcha / MFA, then resume
 
 1. `open_session({ url })` (typically headless) and run the automation up to the captcha / MFA wall.
-2. `pause_session({ session_id })` → keep the returned `snapshot` object. The session is closed.
-3. Launch a headed Edge / Chromium against the same snapshot — either via your own `resume_session({ snapshot, headless: false })` and let the human solve it in the visible window, or by exporting `snapshot.storage_state` to a JSON file Playwright Codegen can load. Solve the wall.
-4. If you went the `resume_session({ headless: false })` route, `pause_session` again once the human is done — that re-snapshots with the post-captcha cookies. If you used an external headed Edge, export its `context.storageState()` back into a fresh snapshot blob (same shape).
-5. `resume_session({ snapshot, headless: true })` → automation continues with auth cookies intact.
+2. `close_session({ session_id, save: true })` → keep the returned `snapshot` object. The session is closed.
+3. Reopen it headed with `open_session({ snapshot, headless: false })` and let the human solve the wall in the visible window. Or launch a headed Edge / Chromium against the same snapshot by exporting `snapshot.storage_state` to a JSON file Playwright Codegen can load.
+4. If you went the `open_session({ snapshot, headless: false })` route, `close_session({ save: true })` again once the human is done — that re-snapshots with the post-captcha cookies. If you used an external headed Edge, export its `context.storageState()` back into a fresh snapshot blob (same shape).
+5. `open_session({ snapshot, headless: true })` → automation continues with auth cookies intact, under a new `session_id`.
 
-Tradeoff: in-page JS state and scroll do NOT survive any pause. If the captcha is mid-flow (form half-filled, SPA-routed deep state), this doesn't help — use `headless: false` on the original `open_session` instead and let the human take over in the same window.
+Tradeoff: in-page JS state and scroll do NOT survive a snapshot. If the captcha is mid-flow (form half-filled, SPA-routed deep state), this doesn't help — use `headless: false` on the original `open_session` instead and let the human take over in the same window.
 
 ### Drive a paginated, framework-controlled table
 
 For "find a row by name → click its edit button → modify a field → save → next page → repeat" flows on Vue/React/Angular admin panels (DNS zone editors, user management, log viewers). The pattern below uses trusted clicks and event-firing input so framework synthetic-event handlers actually trigger (see § Diagnosis › synthetic-click-no-event-trigger for the antipattern).
 
 1. **Open the session.** `open_session({ attach_cdp: true, user_data_dir: <persistent path>, url: <table URL> })`. Persistent profile so login cookies carry across runs.
-2. **Survey the page once.** `list_interactive_elements({ session_id })` (preferred — bundled discovery with click-ready `selector_hint`), OR `accessibility_snapshot({ session_id, summaryOnly: true })` for the role+name overview, OR `dom_query({ session_id, queries: [{ selector: "table tbody tr", fields: ["text", "rect"], match: "all" }] })` to enumerate rows.
+2. **Survey the page once.** `list_interactive_elements({ session_id })` (preferred — bundled discovery with click-ready `selector_hint`), OR `accessibility_snapshot({ session_id, summary_only: true })` for the role+name overview, OR `dom_query({ session_id, queries: [{ selector: "table tbody tr", fields: ["text", "rect"], match: "all" }] })` to enumerate rows.
 3. **Find your target row by visible text.** Use the role/text selector forms directly — no JS needed:
    - `click({ session_id, selector: "tr:has-text(\"RAFAEL SBRISSIA\") button[aria-label=\"Edit\"]" })` — CSS:has-text inside a row.
    - Or `dom_query` once to extract the row's selector hint, then `click` that.
-4. **Wait for the editor surface, then modify.** `wait_for_selector({ session_id, selector: "input[name=\"content\"]" })` → `type_text({ session_id, selector: "input[name=\"content\"]", text: "186.202.153.64", clear: true })`. `type_text` uses real keyboard events; setting `input.value` from `evaluate_script` does NOT fire React/Vue change detection and your save button stays disabled.
+4. **Wait for the editor surface, then modify.** `wait({ session_id, selector: "input[name=\"content\"]" })` → `type_text({ session_id, selector: "input[name=\"content\"]", text: "186.202.153.64", clear: true })`. `type_text` uses real keyboard events; setting `input.value` from `evaluate_script` does NOT fire React/Vue change detection and your save button stays disabled.
 5. **Click save.** `click({ session_id, selector: "role=button[name=\"Save\"]" })` — role-by-name survives class-name mangling across releases.
-6. **Wait for the save confirmation.** `wait_for_selector({ session_id, selector: "[role=alert]:has-text(\"saved\")" })` or whatever your app emits. Don't use `wait({ ms: 1500 })` and pray.
-7. **Advance pagination.** Find the next-page control once via `accessibility_snapshot` (look for `role=button name="Next"` / `name="Próxima página"` etc.), then loop: `click({ selector: "button[aria-label=\"Próxima página\"]" })` → `wait_for_selector({ selector: "tbody tr" })` → re-scan.
+6. **Wait for the save confirmation.** `wait({ session_id, selector: "[role=alert]:has-text(\"saved\")" })` or whatever your app emits. Don't use `wait({ ms: 1500 })` and pray.
+7. **Advance pagination.** Find the next-page control once via `accessibility_snapshot` (look for `role=button name="Next"` / `name="Próxima página"` etc.), then loop: `click({ session_id, selector: "button[aria-label=\"Próxima página\"]" })` → `wait({ session_id, selector: "tbody tr" })` → re-scan.
 8. **Per-page idempotency.** Before clicking edit on a row, re-`dom_query` the table for that row — DOM identity does not carry across navigations. Use the row's stable text content (a person's name, a DNS record name) as the anchor, not a stale element handle.
 
 Anti-pattern this recipe replaces: scripting all of the above through `evaluate_script` with `document.querySelectorAll('*').filter(text-match).click()`. Synthetic clicks don't fire framework handlers on every page; the failure is silent; debugging is painful. Use the dedicated tools and let Playwright dispatch trusted events.
@@ -637,13 +637,13 @@ When several agents (typically one per Claude Code conversation) need to drive t
 }}
 ```
 
-Each agent gets a fresh main tab (the attacher uses `context.newPage()`, doesn't inherit the spawner's tabs). Each agent's `session.pages` map only contains tabs that agent opened or whose `Page.opener()` resolves to one of that agent's tabs — opener-filter handles ownership across servers without coordination.
+Each agent gets a fresh first tab (the attacher uses `context.newPage()`, doesn't inherit the spawner's tabs). Each agent's `session.pages` map only contains tabs that agent opened or whose `Page.opener()` resolves to one of that agent's tabs — opener-filter handles ownership across servers without coordination.
 
-When you're done: just `close_session({session_id})`. Last-out auto-kills the browser; if peers are still attached, browser stays up. Reach for `close_browser({session_id, force:true})` only when you need to nuke the shared browser even though peers are still using it (recovery scenarios — their next tool call surfaces a CDP disconnect).
+When you're done: just `close_session({session_id})`. Last-out auto-kills the browser; if peers are still attached, browser stays up. Reach for `close_session({session_id, kill_browser: true, force: true})` only when you need to nuke the shared browser even though peers are still using it (recovery scenarios — their next tool call surfaces a CDP disconnect).
 
 To debug "who has what tab in this browser":
-- `list_tabs({session_id, include_other_agents: true})` — surfaces orphan / peer-owned pages alongside your own.
-- `claim_tab({session_id, url_pattern})` — take ownership of an orphan tab (no opener, or peer-server-owned page you want to drive). Substring match by default; wrap in `/regex/flags` for regex.
+- `tabs({action: "list", session_id, include_other_agents: true})`: surfaces orphan / peer-owned pages alongside your own.
+- `tabs({action: "claim", session_id, url_pattern})`: take ownership of an orphan tab (no opener, or peer-server-owned page you want to drive). Substring match by default; wrap in `/regex/flags` for regex.
 
 ### Long-lived attach_cdp sessions (chat, support flows, interactive debug)
 
@@ -676,20 +676,20 @@ What's still guarding against runaway sessions:
 
 When NOT to use a long `wall_ttl_ms`:
 - **Video recording is on (`record_video: true`)**: capped at 10 minutes hard. Long recordings produce huge files and "I forgot to stop recording" should cost you minutes, not gigabytes.
-- **Short ephemeral tool calls**: omit `wall_ttl_ms` entirely and the 30-min default is fine.
+- **Short one-shot tool calls**: omit `wall_ttl_ms` entirely and the 30-min default is fine.
 
 ### Download a file and use it
 
 1. `open_session({ attach_cdp: true, user_data_dir, download_dir: "~/work/invoices" })`, or omit `download_dir` to keep the browser's Downloads folder.
 2. `click({ session_id, selector: "role=link[name=\"Download PDF\"]" })`.
-3. `wait_for_download({ session_id })` → `{ state: "completed", path: "/home/me/work/invoices/invoice-0423.pdf", bytes: 48213, ... }`.
-4. Read or upload `path` directly. For several files, repeat the click + `wait_for_download` pair, or click them all and call `wait_for_download` once per file (it returns them oldest first). `list_downloads` shows everything so far.
+3. `downloads({ action: "wait", session_id })` → `{ state: "completed", path: "/home/me/work/invoices/invoice-0423.pdf", bytes: 48213, ... }`.
+4. Read or upload `path` directly. For several files, repeat the click + `downloads` `wait` pair, or click them all and call `downloads` `wait` once per file (it returns them oldest first). `downloads({ action: "list", session_id })` shows everything so far.
 
 ### Get notified of new messages on a logged-in chat
 
 1. `open_session({ attach_cdp: true, user_data_dir })`, log in (`set_window({ state: "show" })` if a human has to), and `navigate` to the conversation.
 2. Find a CSS selector that matches only each message's text (check it with `evaluate_script`), and one that exists only while logged in.
-3. `watch_page({ session_id, name: "chat", selector: ".msg .body", logged_in_selector: "#avatar" })` → `command: "browser-mcp watch --name=chat"`.
+3. `watches({ action: "watch", session_id, name: "chat", selector: ".msg .body", logged_in_selector: "#avatar" })` → `command: "browser-mcp watch --name=chat"`.
 4. Run `browser-mcp watch --name=chat --wait` as a background command. It exits on the next message with the events and `VERDICT: EVENTS`; handle them and run it again. A scheduled task can run `browser-mcp watch --name=chat` on its own schedule instead, which also restarts the watcher after a reboot and reports what came in meanwhile.
 5. `VERDICT: ENDED` with `reason: "logged_out"` means the login expired: log in again in the profile, then run the command again.
 
@@ -698,8 +698,8 @@ When NOT to use a long `wall_ttl_ms`:
 1. `open_session` + log in (via `type_text` / `click` against the login form, or via the `wp` plugin's `use: "wordpress"` mode if it's a WP site).
 2. `navigate({session_id, url})` to the page you want to audit.
 3. `axe_audit({session_id})` — omit `url` so the audit runs on the session's current page with cookies intact. Defaults cover WCAG 2.0/2.1 A+AA + best-practice.
-4. Triage: `violations` (axe is confident) and `incomplete` (axe couldn't decide — treat as needs-review). Each entry's `helpUrl` points at the axe-core rule doc with fix guidance.
-5. For CI-style pass/fail: `axe_audit({session_id, summaryOnly: true})` returns only counts + impact breakdown.
+4. Triage: `violations` (axe is confident) and `incomplete` (axe couldn't decide — treat as needs-review). Each entry's `help_url` points at the axe-core rule doc with fix guidance.
+5. For CI-style pass/fail: `axe_audit({session_id, summary_only: true})` returns only counts + impact breakdown.
 6. To re-audit after a fix, just call `axe_audit({session_id})` again; the session keeps the page state. To audit a different page, `navigate({session_id, url: newUrl})` then re-audit.
 
 ## Diagnosis {#diagnosis}
@@ -711,11 +711,11 @@ Quick symptom lookup:
 | Symptom | Phenomenon |
 |---|---|
 | `list_modes` returns "No modes registered" or an expected mode is absent | [Mode not registered](#mode-not-registered) |
-| `Match: YES` / high `visualScore` with visible mismatch on the live page; `Mask coverage: N.N%` is high | [Mask coverage trap](#mask-coverage-trap) |
-| `alignOn` warns "delta exceeds 100px," or delta is small but the comparison drifts in a consistent direction across runs | [Coordinate frame mismatch](#coordinate-frame-mismatch) |
+| `match: true` / high `score` with visible mismatch on the live page; `mask.coverage_percent` is high | [Mask coverage trap](#mask-coverage-trap) |
+| `compare`'s `anchor` notes that the anchors are over 100px apart, or the offset is small but the comparison drifts in a consistent direction across runs | [Coordinate frame mismatch](#coordinate-frame-mismatch) |
 | Mask in the diff PNG doesn't line up with the masked element's actual rendered position | [Animation race](#animation-race) |
 | `align_elements` reports `ambiguous-minimum` warning, or two distant deltas with similar scores | [Repetitive-UI ambiguity](#repetitive-ui-ambiguity) |
-| `align_elements` reports `hit-search-edge` and a delta equal to `maxRadius` | [Search radius too small](#search-radius-too-small) |
+| `align_elements` reports `hit-search-edge` and a delta equal to `max_radius` | [Search radius too small](#search-radius-too-small) |
 | `align_elements` reports `content-change` for elements that visibly look misaligned | [Content vs translation misclassification](#content-vs-translation) |
 | `evaluate_script("el.click()")` returns success but the page state doesn't change; a save button stays disabled after a value-setter eval; framework synthetic-event handlers don't fire | [Synthetic-click no-event-trigger](#synthetic-click-no-event-trigger) |
 | `target="_blank" href="data:..."` click returns success but no popup tab appears; `context.pages()` stays the same; `waitForEvent("page")` times out | [Data-URL popup silently blocked](#data-url-popup-blocked) |
@@ -726,7 +726,7 @@ Quick symptom lookup:
 
 ### Control inside an iframe {#control-inside-iframe}
 
-**Symptom:** a control you can see in a screenshot doesn't show up in `accessibility_snapshot` with a scope, `dom_query`, or `evaluate_script`, or a click on a page element under it fails with "`<iframe …>` intercepts pointer events".
+**Symptom:** a control you can see in a screenshot doesn't show up in `accessibility_snapshot` with a `scope`, `dom_query`, or `evaluate_script`, or a click on a page element under it fails with "`<iframe …>` intercepts pointer events".
 
 **Cause:** the control is in an iframe, which is a separate document. Page-level scripts and CSS stop at the `<iframe>` element, and when the iframe sits inside a closed shadow root (Cloudflare Turnstile), CSS can't reach the `<iframe>` element either.
 
@@ -742,45 +742,45 @@ Quick symptom lookup:
 
 ### Mask coverage trap {#mask-coverage-trap}
 
-**Symptom:** `compare_element` or `compare_screenshot` reports `Match: YES` with low diff percent (or `design_audit` reports a high `visualScore`), but the live page visibly does not match the reference. `Mask coverage: N.N%` is high.
+**Symptom:** `compare` reports `match: true` with a low `diff_percent` (or `design_audit` reports a high `visual.score`), but the live page visibly does not match the reference. `mask.coverage_percent` is high.
 
-**Cause:** masks obscure most of the comparison region. The remaining unmasked area is uniform across both sides (typically wrapper background) and trivially matches. The combination `ignoreAllImages: true` + `ignoreText: true` on content-heavy regions is the canonical fingerprint, but any mask configuration that exceeds ~60% coverage warrants verification.
+**Cause:** masks obscure most of the comparison region. The remaining unmasked area is uniform across both sides (typically wrapper background) and trivially matches. The combination `ignore_all_images: true` + `ignore_text: true` on content-heavy regions is the canonical fingerprint, but any mask configuration that exceeds ~60% coverage warrants verification.
 
-**Fix:** re-run with masks removed (or with a narrower set) and read the unmasked score. Treat the unmasked score as the honest measurement; masked-flag invocations are diagnostic isolations, not headline numbers. The tool emits a warning when coverage > 60% with both broad flags; consumers can gate on `Mask coverage: N.N%` directly.
+**Fix:** re-run with masks removed (or with a narrower set) and read the unmasked score. Treat the unmasked score as the honest measurement; masked-flag invocations are diagnostic isolations, not headline numbers. `compare` adds a note when coverage > 50%, and a sharper one when it's > 60% with both broad flags; consumers can gate on `mask.coverage_percent` directly.
 
 When the consumer's mask configuration is built from upstream design-tooling outputs (e.g. figexport's `masked.json` regions), see `../figexport/llms-full.txt#masked-region-semantics` for what those regions are intended to express — that's the source-side rule that this phenomenon is the consumer-side violation of.
 
 ### Coordinate frame mismatch {#coordinate-frame-mismatch}
 
-**Symptom:** `compare_element` `alignOn` reports a delta that exceeds the 100px warning threshold, OR delta is small but the comparison drifts in a consistent direction across runs.
+**Symptom:** `compare` with `anchor` notes that the anchors are over 100px apart, OR the resulting `expected_offset` is small but the comparison drifts in a consistent direction across runs.
 
-**Cause:** values from a non-viewport coordinate frame (e.g. canvas-relative bboxes from a design source file) were supplied to a viewport-pixel field. The conversion offset between frames absorbs into `deltaX` / `deltaY` and shifts the reference crop. The phenomenon is generic — it applies any time non-viewport coords cross the API boundary, not just on `alignOn.referenceRect`.
+**Cause:** values from a non-page coordinate frame (e.g. canvas-relative bboxes from a design source file) were supplied to a page- or image-pixel field. The conversion offset between frames absorbs into the offset and shifts where `expected` lands on `actual`. The phenomenon is generic — it applies any time non-page coords cross the API boundary, not just on `anchor.actual_rect` / `anchor.expected_rect`.
 
-**Fix:** convert source coords to HTML viewport pixels before passing them to the tool. The conversion rule for crossing frames lives at § Cross-cutting concepts › Coordinate spaces (and at `../figexport/llms-full.txt#coordinate-spaces` for the upstream-side full treatment). If you only need element-relative alignment, use `alignTo: "top"|"center"` instead of `alignOn` — `alignTo` doesn't take user-supplied coordinates, so it's immune to this class of misread.
+**Fix:** convert source coords to page / image pixels before passing them to the tool. The conversion rule for crossing frames lives at § Cross-cutting concepts › Coordinate spaces (and at `../figexport/llms-full.txt#coordinate-spaces` for the upstream-side full treatment). If you only need a simple placement, use `align: "center"` or a selector anchor (`anchor.actual_selector` / `anchor.expected_selector`) instead of a rect — those don't take user-supplied coordinates, so they're immune to this class of misread.
 
 ### Animation race {#animation-race}
 
 **Symptom:** mask in the diff PNG doesn't line up with the masked element's actual rendered position; pixels that should be masked aren't, or vice versa.
 
-**Cause:** between `compare_element`/`compare_screenshot`'s screenshot capture and its post-screenshot mask-bbox query, an animation or transition fired that moved or resized the masked element. The mask rect describes a position the element no longer occupies in the captured pixels.
+**Cause:** between a live side's screenshot capture and its post-screenshot mask-bbox query, an animation or transition fired that moved or resized the masked element. The mask rect describes a position the element no longer occupies in the captured pixels.
 
-**Fix:** stabilize before the capture. Either inject a freeze stylesheet via the `actions` array (`{action: "evaluate", script: "..."}` adding `*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }`), or pass `delay` greater than the longest transition duration in the block, or use `design_audit`'s `freezeAnimations: true` flag if applicable. Verify by double-capturing — two screenshots taken 1 s apart should diff at ≥ 0.99.
+**Fix:** stabilize before the capture. Either inject a freeze stylesheet via the side's `actions` array (`{action: "evaluate", script: "..."}` adding `*, *::before, *::after { animation-play-state: paused !important; transition: none !important; }`), or pass `delay` greater than the longest transition duration in the block, or use `design_audit`'s `freeze_animations: true` flag if applicable. Verify by double-capturing — two screenshots taken 1 s apart should diff at ≥ 0.99.
 
 ### Repetitive-UI ambiguity {#repetitive-ui-ambiguity}
 
-**Symptom:** `align_elements` reports `[ambiguous]` classification or `ambiguous-minimum` warning on an element. Multiple deltas tied within 1.1× of the best score sit ≥ 4px apart.
+**Symptom:** `align_elements` reports `ambiguous` classification or `ambiguous-minimum` warning on an element. Multiple deltas tied within 1.1× of the best score sit ≥ 4px apart.
 
 **Cause:** the candidate element's pixels appear at multiple plausible positions in the reference window — typical of grid items, repeated icons, list rows. SAD can't tell them apart by pixels alone.
 
-**Fix:** disambiguate structurally rather than visually. Pass an explicit `selectors` list with a more specific selector (e.g. `:nth-of-type(3)` or an `id`-anchored path) so the tool only considers one candidate per visual instance. If the repetition is itself the misalignment (e.g. one card moved into another's slot), `align_elements` is the wrong tool — use `compare_element` per-card with `alignTo` to verify each instance independently.
+**Fix:** disambiguate structurally rather than visually. Pass an explicit `selectors` list with a more specific selector (e.g. `:nth-of-type(3)` or an `id`-anchored path) so the tool only considers one candidate per visual instance. If the repetition is itself the misalignment (e.g. one card moved into another's slot), `align_elements` is the wrong tool — use `compare` per card, with `selector` on `actual` and `anchor` selectors, to verify each instance independently.
 
 ### Search radius too small {#search-radius-too-small}
 
-**Symptom:** `align_elements` reports `hit-search-edge` warning with a delta equal to `maxRadius` (default 60). The aligned-diff is reduced but not minimized.
+**Symptom:** `align_elements` reports `hit-search-edge` warning with a delta equal to `max_radius` (default 60). The aligned-diff is reduced but not minimized.
 
-**Cause:** the real shift exceeds the search radius. Cluster geometry is supposed to set the radius automatically (a 12px-tall red strip implies ≤ 12px of vertical shift), but baseline diff clustering caps at `topClusters` and a small element near a much larger cluster can hit the ceiling.
+**Cause:** the real shift exceeds the search radius. Cluster geometry is supposed to set the radius automatically (a 12px-tall red strip implies ≤ 12px of vertical shift), but baseline diff clustering caps at `top_clusters` and a small element near a much larger cluster can hit the ceiling.
 
-**Fix:** raise `maxRadius` (e.g. 120) and re-run. If the shift is genuinely large (> ~100px), DOM-reported coordinates may be the better starting point — use `compare_element` with `alignOn` and a known anchor pair instead. The element being far off-position from where its DOM position implies is itself a finding worth surfacing.
+**Fix:** raise `max_radius` (e.g. 120) and re-run. If the shift is genuinely large (> ~100px), DOM-reported coordinates may be the better starting point — use `compare` with `anchor` and a known anchor pair instead. The element being far off-position from where its DOM position implies is itself a finding worth surfacing.
 
 ### Synthetic-click no-event-trigger {#synthetic-click-no-event-trigger}
 
@@ -791,12 +791,12 @@ When the consumer's mask configuration is built from upstream design-tooling out
 **Fix:** use the dedicated tools, which dispatch trusted events through Playwright:
 - For clicks: `click({ session_id, selector })` instead of `evaluate_script("el.click()")`. Playwright's `page.click()` resolves the element actionability (visible, enabled, stable), then dispatches a real `mousedown`/`mouseup`/`click` sequence with `isTrusted: true`.
 - For input value changes: `type_text({ session_id, selector, text, clear: true })` instead of `evaluate_script("input.value = '...'")`. Playwright sends real keystroke events, which the framework's input-event listener honors.
-- For checkboxes / radios: `check` / `uncheck` for the same reason.
+- For checkboxes / radios: `check` (with `checked: false` to clear a checkbox) for the same reason.
 - For dropdowns: `select_option({ session_id, selector, value })` over `evaluate_script("select.value = '...'")`.
 
 If you absolutely must use `evaluate_script` (e.g. for a click on a page-defined custom element handler that only listens for synthetic clicks, or for forcing a state mutation when the trusted-click path is blocked by an overlay), follow up with `el.dispatchEvent(new Event("input", {bubbles: true}))` and `el.dispatchEvent(new Event("change", {bubbles: true}))` to give the framework a chance to react. But that's a last resort — the trusted-event path through `click` / `type_text` is shorter, safer, and works on more sites.
 
-**Why this is easy to miss:** the failure is silent and the script return value is "success" (the click() call did not throw). The only signal is downstream — your post-click `wait_for_selector` times out, or the next page doesn't navigate to where it should. Detect by running the same flow through `click({ selector })` once; if the trusted-event path succeeds where `evaluate_script` failed, you've confirmed it.
+**Why this is easy to miss:** the failure is silent and the script return value is "success" (the click() call did not throw). The only signal is downstream — your post-click `wait` with `selector` times out, or the next page doesn't navigate to where it should. Detect by running the same flow through `click({ selector })` once; if the trusted-event path succeeds where `evaluate_script` failed, you've confirmed it.
 
 ### Data-URL popup silently blocked {#data-url-popup-blocked}
 
@@ -832,7 +832,7 @@ There is **NO server-side cap on `wall_ttl_ms` for non-recording sessions**. Sou
 
 ### Download fails with a GUID filename {#download-guid-failure}
 
-**Symptom:** In an attach_cdp session, a download shows in the browser's download list under a GUID name and fails with "Couldn't download - Download error". `wait_for_download` returns `state: "failed"` with `error: "canceled"`. Empty `C:\tmp\playwright-artifacts-*` folders pile up on Windows.
+**Symptom:** In an attach_cdp session, a download shows in the browser's download list under a GUID name and fails with "Couldn't download - Download error". `downloads` (`wait`) returns `state: "failed"` with `error: "canceled"`. Empty `C:\tmp\playwright-artifacts-*` folders pile up on Windows.
 
 **Cause:** Playwright's `connectOverCDP` without `noDefaults` sends `Browser.setDownloadBehavior` with `behavior: "allowAndName"` (GUID filenames) and `downloadPath` set to a temp folder it creates on the connecting machine, e.g. `/tmp/playwright-artifacts-XXXX`. A Windows browser driven from WSL reads that as `C:\tmp\playwright-artifacts-XXXX`, creates the folder, and cancels the download with 0 bytes. browser-mcp sends `behavior: "default"` right after connecting, which puts the browser back on its own download settings. The setting belongs to the browser profile, not to one connection, so the symptom comes back when something else connects to the same profile with Playwright defaults: an older browser-mcp, or your own `connectOverCDP` script.
 
@@ -843,7 +843,7 @@ There is **NO server-side cap on `wall_ttl_ms` for non-recording sessions**. Sou
 
 ### File URL refused by BROWSER_MCP_FILE_ROOT {#file-root-refused}
 
-**Symptom:** a `file://` URL fails with `net::ERR_ACCESS_DENIED`, whether you passed it to `navigate`, `open_session`, `open_tab` or a one-shot tool's `url` / `referenceUrl`. On a local page that does load, an iframe or a script that points at another local file gets an empty frame or an error page. In Firefox, every `file://`, `jar:` and `view-source:` URL fails, including files in the project.
+**Symptom:** a `file://` URL fails with `net::ERR_ACCESS_DENIED`, whether you passed it to `navigate`, `open_session`, `tabs` `open` or a one-shot tool's `url` (a comparison side's `url` included). On a local page that does load, an iframe or a script that points at another local file gets an empty frame or an error page. In Firefox, every `file://`, `jar:` and `view-source:` URL fails, including files in the project.
 
 **Cause:** the server runs with `BROWSER_MCP_FILE_ROOT`, which keeps the browser out of files beyond one folder (usually the project). In Chromium and WebKit, a `file://` request outside that folder fails before the file is read, however it was reached: a tool call, an iframe, a popup, a download, or a script setting `location.href`. Symlinks count as the folder they point to. Firefox can't be checked per folder, because a local page it opens can load other local files without browser-mcp seeing the request. So in Firefox browser-mcp only opens `http(s):`, `data:`, `blob:` and `about:blank`, and Firefox itself already refuses `file://` URLs that web pages ask for. Without `BROWSER_MCP_FILE_ROOT`, `ERR_ACCESS_DENIED` on a `file://` URL means the browser can't read the file.
 
@@ -856,14 +856,14 @@ There is **NO server-side cap on `wall_ttl_ms` for non-recording sessions**. Sou
 
 **Symptom:** `align_elements` classifies an element as `content-change` even though it visually looks misaligned, OR classifies it as `translation` with a small delta when the real bug is a content swap (different text, different image, color shift).
 
-**Cause:** the classifier compares baseline-diff to aligned-diff at the chosen delta. If translation reduces the diff by less than `minImprovement` (default 0.005), the element is labelled `content-change`. If translation reduces the diff a lot but the residual is still high, the label is `translation` even though more is wrong.
+**Cause:** the classifier compares baseline-diff to aligned-diff at the chosen delta. If translation reduces the diff by less than `min_improvement` (default 0.005), the element is labelled `content-change`. If translation reduces the diff a lot but the residual is still high, the label is `translation` even though more is wrong.
 
-**Fix:** read both `improvement` and `alignedDiff` together, not just the classification.
-- High `improvement` + low `alignedDiff` → real translation, fix is the reported delta.
-- High `improvement` + high `alignedDiff` → translation helps but doesn't finish; there's a content delta layered on top. Run `compare_element` with the recovered delta as `alignTo`-equivalent input to inspect the residual.
-- Low `improvement` + high `alignedDiff` → genuine content change. Switch to `compare_element` (for visual diff) or `design_compare` (for property-level checks).
+**Fix:** read both `improvement` and `aligned_score` together, not just the classification.
+- High `improvement` + low `aligned_score` → real translation, fix is the reported delta.
+- High `improvement` + high `aligned_score` → translation helps but doesn't finish; there's a content delta layered on top. Read the `aligned` diff and `images.diff_after` to inspect the residual.
+- Low `improvement` + high `aligned_score` → genuine content change. Switch to `compare` (for visual diff) or `design_audit` (for property-level checks).
 
-If `minImprovement` looks too aggressive for a particular case (small elements where a 0.005 SAD shift represents meaningful realignment), lower it via the parameter.
+If `min_improvement` looks too aggressive for a particular case (small elements where a 0.005 SAD shift represents meaningful realignment), lower it via the parameter.
 
 ## Versioning {#versioning}
 

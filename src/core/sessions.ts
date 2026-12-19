@@ -4,8 +4,23 @@ import fs from "node:fs/promises";
 import type { Browser, BrowserContext, BrowserServer, Dialog, Disposable, Page } from "playwright";
 import { playwright } from "../utils/playwright.js";
 import { trimMemoryWhenIdle } from "../utils/memory-trim.js";
-import { checkInitScript, getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, visibleLanguageArgs, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
-import { connectBrowserStack } from "../utils/browserstack.js";
+import {
+  acquireBrowserSlot,
+  checkInitScript,
+  closeBrowserGracefully,
+  closeServerBounded,
+  launchBrowser,
+  matchVisibleChromium,
+  realisticUserAgent,
+  releaseBrowserSlot,
+  toolContextStorage,
+  untrackServer,
+  visibleChromiumReady,
+  warmUpFirstFrame,
+  type BrowserName,
+} from "../utils/browser.js";
+import { DEFAULT_VIEWPORT } from "../utils/schemas.js";
+import type { SessionHook } from "../plugins/types.js";
 import { forceKillProfile, otherProcessSessionCount, setBrowserWindows, spawnAttachCdpRelay, type AttachCdpHandle, type WindowResult } from "../utils/cdp-relay.js";
 import { readSidecar, setSessionTabs, takeDeadTabs } from "../utils/browser-sidecar.js";
 import { execFileSync } from "node:child_process";
@@ -116,7 +131,7 @@ async function openBackgroundPage(context: BrowserContext, browserPid: number): 
       try {
         setBrowserWindows(browserPid, "sweep");
       } catch (e) {
-        console.error(`[browser-mcp] open_tab: could not hide the new window (${(e as Error).message})`);
+        console.error(`[browser-mcp] tabs open: could not hide the new window (${(e as Error).message})`);
       }
       return p;
     }
@@ -274,6 +289,15 @@ async function applyMedia(page: Page, media: MediaSettings, attached: boolean): 
   await page.emulateMedia(options);
 }
 
+/** For a sizeNewTab the caller doesn't wait for: report a failure unless the tab closed. */
+function logViewportFailure(apply: Promise<void>, page: Page, tabId: string): void {
+  apply.catch((e) => {
+    if (!page.isClosed()) {
+      console.error(`[browser-mcp] could not give tab "${tabId}" the session's page size (${(e as Error).message})`);
+    }
+  });
+}
+
 /** For an applyMedia the caller doesn't wait for: report a failure unless the tab closed. */
 function logMediaFailure(apply: Promise<void>, page: Page, tabId: string): void {
   apply.catch((e) => {
@@ -284,6 +308,16 @@ function logMediaFailure(apply: Promise<void>, page: Page, tabId: string): void 
 }
 
 const STOP_EMULATING_MEDIA = { reducedMotion: null, colorScheme: null, forcedColors: null, contrast: null };
+
+/** Give an attach_cdp tab that stays open its window's own size back (Playwright has no call to stop emulating it). */
+async function stopEmulatingViewport(page: Page): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Emulation.clearDeviceMetricsOverride");
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
 
 export interface OpenSessionOptions extends MediaSettings {
   browser?: BrowserName;
@@ -355,23 +389,34 @@ export interface OpenSessionOptions extends MediaSettings {
    * within ~5 min) to hold it open. record_video is not supported (Playwright's
    * video API needs a locally-launched context, not a remote connect()).
    */
-  useBrowserStack?: boolean;
-  /** BrowserStack desktop OS (e.g. "Windows", "OS X"). useBrowserStack only, no device. Default Windows 11. */
-  browserStackOs?: string;
-  /** BrowserStack OS/device version (desktop "11"/"Sequoia"…, or the iOS version e.g. "17" for a real device). useBrowserStack only. */
-  browserStackOsVersion?: string;
-  /** Real BrowserStack device name (e.g. "iPhone 15 Pro Max"). When set, the session runs on a real device — real iOS Safari. useBrowserStack only. */
-  browserStackDevice?: string;
+  use_browser_stack?: boolean;
+  /** BrowserStack desktop OS (e.g. "Windows", "OS X"). use_browser_stack only, no device. Default Windows 11. */
+  browser_stack_os?: string;
+  /** BrowserStack OS/device version (desktop "11"/"Sequoia"…, or the iOS version e.g. "17" for a real device). use_browser_stack only. */
+  browser_stack_os_version?: string;
+  /** Real BrowserStack device name (e.g. "iPhone 15 Pro Max"). When set, the session runs on a real device — real iOS Safari. use_browser_stack only. */
+  browser_stack_device?: string;
   /**
    * Route this BrowserStack session through a BrowserStack Local tunnel so the
    * remote browser/device can reach localhost + private URLs served from this
-   * machine (e.g. http://site.localhost/). useBrowserStack only. The tunnel is a
+   * machine (e.g. http://site.localhost/). use_browser_stack only. The tunnel is a
    * shared, ref-counted daemon started on demand and stopped when the last
    * tunneled session closes. Requires BROWSERSTACK_ACCESS_KEY.
    */
-  browserStackLocal?: boolean;
+  browser_stack_local?: boolean;
   /** Log file for the Local tunnel. Default <output dir>/browserstack-local.log. */
-  browserStackLocalLog?: string;
+  browser_stack_local_log?: string;
+  /**
+   * A browser one tool call opens and closes: it waits for a
+   * BROWSER_MCP_MAX_BROWSERS slot, doesn't count toward
+   * BROWSER_MCP_MAX_SESSIONS, isn't listed, and a tool timeout kills it.
+   * keep() turns it into an ordinary session.
+   */
+  one_shot?: boolean;
+  /** Plugin session hooks (e.g. a login cookie) run before the first navigation, after the call's `use` modes. */
+  session_hooks?: SessionHook[];
+  /** Name of the tool opening the session, passed to session hooks. */
+  tool_name?: string;
   /**
    * Accept self-signed, expired, or otherwise invalid TLS certificates without
    * error. Set true for local dev servers with self-signed certs. Without this,
@@ -399,15 +444,20 @@ export interface OpenSessionOptions extends MediaSettings {
   init_script?: string;
 }
 
+type Viewport = { width: number; height: number };
+
 export interface TabInfo {
   tab_id: string;
   url: string;
   active: boolean;
+  viewport: Viewport;
 }
 
 export interface SessionInfo {
   session_id: string;
   browser: BrowserName;
+  /** Size of tabs the session opens next; each tab reports its own in tabs[]. */
+  viewport: Viewport;
   record_video: boolean;
   video_dir?: string;
   active_tab_id: string;
@@ -431,8 +481,8 @@ export interface CloseResult {
 }
 
 /**
- * Opaque-ish state-handover blob produced by `pause_session` and consumed by
- * `resume_session`. Carries the storage layer (cookies + origin storage) and
+ * Opaque-ish state-handover blob produced by `close_session` with `save` and
+ * consumed by `open_session` with `snapshot`. Carries the storage layer (cookies + origin storage) and
  * the launch options needed to reopen an equivalent session.
  *
  * NOT preserved across pause/resume: in-page JS state, scroll position,
@@ -443,7 +493,7 @@ export interface CloseResult {
 export interface SessionSnapshot {
   /** Playwright storageState() output — cookies + per-origin localStorage / sessionStorage / IndexedDB. */
   storage_state: object;
-  /** Active tab URL at pause time. resume_session navigates here on open. */
+  /** Active tab URL at pause time. open_session with snapshot navigates here on open. */
   url: string;
   /** Viewport carried from the paused session. */
   viewport: { width: number; height: number };
@@ -455,7 +505,7 @@ export interface SessionSnapshot {
   /** The session's emulate_media settings at pause time. */
   media?: MediaSettings;
   init_script?: string;
-  /** Browser engine. resume_session refuses if the consumer requests a different engine. */
+  /** Browser engine. open_session with snapshot refuses if the consumer requests a different engine. */
   browser: BrowserName;
   /** ISO timestamp the snapshot was taken — for debugging stale snapshots. */
   paused_at: string;
@@ -470,6 +520,14 @@ export interface PauseSessionResult {
 interface Session {
   id: string;
   browserName: BrowserName;
+  /** Opened by one tool call, closed when it ends (OpenSessionOptions.one_shot). */
+  oneShot: boolean;
+  /** Holds a BROWSER_MCP_MAX_BROWSERS slot, released on close. */
+  holdsSlot: boolean;
+  /** Size new tabs get. */
+  viewport: Viewport;
+  /** Each tab's size, set when it opens and by setViewport. */
+  tabViewports: Map<string, Viewport>;
   server?: BrowserServer;
   browser: Browser;
   context: BrowserContext;
@@ -487,7 +545,7 @@ interface Session {
   closing: boolean;
   /** True for any attach_cdp session (auto_launch or explicit endpoint). Skips browser.close() in close path — that would kill the attached browser process. */
   isAttachCdp: boolean;
-  /** True when this session runs on a real BrowserStack device (useBrowserStack + browserStackDevice). Real iOS Safari does not surface a file-chooser event to automation, so click_to_upload fast-fails on these. */
+  /** True when this session runs on a real BrowserStack device (use_browser_stack + browser_stack_device). Real iOS Safari does not surface a file-chooser event to automation, so a click upload fails fast on these. */
   isBrowserStackRealDevice: boolean;
   /** Set ONLY on auto_launch attach_cdp sessions. Holds the relay/browser handle for teardown. Undefined for explicit-string-endpoint attaches (user owns lifecycle). */
   attachCdp?: AttachCdpHandle;
@@ -495,7 +553,7 @@ interface Session {
   sidecarDir: string | null;
   /**
    * Tabs this session opened (not ones it reused or took over with
-   * claim_tab). They close with the session, and the sidecar lists them so
+   * tabs action "claim"). They close with the session, and the sidecar lists them so
    * another process closes them if this one dies first.
    */
   ownedPages: Set<Page>;
@@ -514,9 +572,9 @@ interface Session {
   prompts: PromptTracker;
   /** The context "dialog" listener, removed on close: an attach_cdp context outlives the session. */
   onDialog: (dialog: Dialog) => void;
-  /** The open() options that pick the browser and profile, for watch_page to reopen an equivalent session. */
+  /** The open() options that pick the browser and profile, for watches action "watch" to reopen an equivalent session. */
   openFields: OpenSessionOptions;
-  /** Launch-time options captured for pause_session — replayed verbatim into resume_session's open(). */
+  /** Launch-time options captured for close_session with save, replayed verbatim into open() for open_session with snapshot. */
   pauseFields: {
     viewport: { width: number; height: number };
     user_agent?: string;
@@ -531,10 +589,30 @@ const DEFAULT_WALL_TTL = 30 * 60 * 1000;
 const VIDEO_DEFAULT_WALL_TTL = 2 * 60 * 1000;
 const VIDEO_MAX_WALL_TTL = 10 * 60 * 1000;
 const JANITOR_INTERVAL = 30 * 1000;
-const DEFAULT_VIEWPORT = { width: 1280, height: 720 };
+/** How many closed sessions and tabs are remembered for error messages. */
+const CLOSED_HISTORY = 200;
+
+const CLOSE_REASONS: Record<string, string> = {
+  manual: "close_session closed it",
+  idle_ttl: "it had no tool call for its idle_ttl_ms",
+  wall_ttl: "it reached its wall_ttl_ms",
+  paused: "close_session saved it as a snapshot and closed it",
+  kill_browser: "close_session killed its browser",
+  browser_disconnected: "its browser closed or crashed",
+  one_shot: "it was a one-shot browser, which closes when its call ends",
+};
+
+interface ClosedRecord {
+  reason: string;
+  at: number;
+  session_id: string;
+}
 
 class SessionManager {
   private sessions = new Map<string, Session>();
+  private closedSessions = new Map<string, ClosedRecord>();
+  private closedTabs = new Map<string, ClosedRecord>();
+  private tabSeq = 0;
   private janitor?: NodeJS.Timeout;
   private signalsBound = false;
   // 0 = unlimited
@@ -561,17 +639,45 @@ class SessionManager {
     });
   }
 
-  async open(opts: OpenSessionOptions): Promise<SessionInfo> {
-    if (this.maxSessions > 0 && this.sessions.size >= this.maxSessions) {
+  /** Sessions that count toward BROWSER_MCP_MAX_SESSIONS: every open one except one-shot browsers. */
+  private persistentCount(): number {
+    return [...this.sessions.values()].filter((s) => !s.oneShot && !s.closing).length;
+  }
+
+  checkSessionLimit(): void {
+    if (this.maxSessions > 0 && this.persistentCount() >= this.maxSessions) {
       throw new Error(
-        `Session limit reached (${this.maxSessions} open). Close an existing ` +
-          `session first or raise BROWSER_MCP_MAX_SESSIONS.`,
+        `Session limit reached (${this.maxSessions} open). Close a session with close_session ` +
+          `(list_sessions shows them) or raise BROWSER_MCP_MAX_SESSIONS.`,
       );
     }
+  }
 
-    if (opts.useBrowserStack && opts.attach_cdp) {
+  async open(opts: OpenSessionOptions): Promise<SessionInfo> {
+    if (!opts.one_shot) this.checkSessionLimit();
+    const ctx = toolContextStorage.getStore();
+    const ctxHooks = ctx?.sessionHooks ?? [];
+    const hooks = [...ctxHooks, ...(opts.session_hooks ?? [])];
+    if (hooks.length > 0 && opts.attach_cdp) {
       throw new Error(
-        "useBrowserStack and attach_cdp are mutually exclusive — BrowserStack runs a remote cloud browser, attach_cdp attaches to a local Chromium-channel browser. Pick one.",
+        "use (plugin modes) doesn't apply to attach_cdp sessions: the session shares the profile's cookies, so log in to the profile itself instead.",
+      );
+    }
+    if (opts.one_shot) await acquireBrowserSlot();
+    try {
+      const info = await this.openInner(opts, hooks);
+      if (ctx && ctxHooks.length > 0) ctx.hooksConsumed = true;
+      return info;
+    } catch (e) {
+      if (opts.one_shot) releaseBrowserSlot();
+      throw e;
+    }
+  }
+
+  private async openInner(opts: OpenSessionOptions, hooks: SessionHook[]): Promise<SessionInfo> {
+    if (opts.use_browser_stack && opts.attach_cdp) {
+      throw new Error(
+        "use_browser_stack and attach_cdp are mutually exclusive — BrowserStack runs a remote cloud browser, attach_cdp attaches to a local Chromium-channel browser. Pick one.",
       );
     }
     if (opts.has_touch && opts.attach_cdp) {
@@ -585,7 +691,7 @@ class SessionManager {
     const outputDir = opts.output_dir ?? ".browser";
     const recordVideo = opts.record_video === true;
 
-    if (opts.useBrowserStack && recordVideo) {
+    if (opts.use_browser_stack && recordVideo) {
       throw new Error(
         "record_video is not supported on BrowserStack sessions — Playwright's video API requires a locally-launched context, not a remote connect(). Use BrowserStack's own session video in its dashboard.",
       );
@@ -674,30 +780,22 @@ class SessionManager {
         console.error(`[browser-mcp] attach_cdp: could not restore the browser's download settings; downloads may fail (${(e as Error).message})`);
       }
       windowPid = await windowBrowserPid(browser, attachCdp);
-    } else if (opts.useBrowserStack) {
-      // BrowserStack cloud grid. connectBrowserStack returns a connect()'d
-      // Browser (no BrowserServer). A device name routes to a real mobile
-      // device (real iOS Safari); otherwise a desktop OS host. The remote
-      // session ends when we browser.close() in the non-attach close path.
-      browser = await connectBrowserStack({
-        browser: browserName,
-        os: opts.browserStackOs,
-        osVersion: opts.browserStackOsVersion,
-        device: opts.browserStackDevice,
-        local: opts.browserStackLocal,
-        localLog: opts.browserStackLocalLog,
-      });
     } else {
-      const bt = getBrowserType(browserName);
-      const headless = opts.headless ?? true;
-      const gpu = gpuLaunchOverrides(browserName);
-      server = await bt.launchServer({
-        headless,
-        args: [...gpu.args, ...visibleLanguageArgs(browserName, headless)],
-        env: gpu.env,
-        firefoxUserPrefs: gpu.firefoxUserPrefs,
-      });
-      browser = await bt.connect(server.wsEndpoint());
+      // A BrowserStack browser is connect()'d (no BrowserServer). A device
+      // name routes to a real mobile device (real iOS Safari); otherwise a
+      // desktop OS host. The remote session ends when we browser.close() in
+      // the non-attach close path.
+      ({ server, browser } = await launchBrowser(browserName, {
+        headless: opts.headless ?? true,
+        useBrowserStack: opts.use_browser_stack,
+        browserStack: {
+          os: opts.browser_stack_os,
+          osVersion: opts.browser_stack_os_version,
+          device: opts.browser_stack_device,
+          local: opts.browser_stack_local,
+          localLog: opts.browser_stack_local_log,
+        },
+      }));
     }
 
     let videoDir: string | undefined;
@@ -795,7 +893,7 @@ class SessionManager {
           console.error(`[browser-mcp] attach_cdp: could not hide the browser window or size it to the screen (${(e as Error).message})`);
         }
       }
-    } else if (opts.useBrowserStack) {
+    } else if (opts.use_browser_stack) {
       // BrowserStack: mirror the proven ephemeral path (utils/browser.ts).
       // Pass ONLY viewport + storageState — deliberately NOT user_agent /
       // locale / timezone, so a real device keeps its genuine platform UA
@@ -804,11 +902,11 @@ class SessionManager {
       if (viewport) contextOpts.viewport = viewport;
       if (opts.storageState) contextOpts.storageState = opts.storageState;
       if (opts.ignore_https_errors) contextOpts.ignoreHTTPSErrors = true;
-      if (opts.has_touch && !opts.browserStackDevice) contextOpts.hasTouch = true;
+      if (opts.has_touch && !opts.browser_stack_device) contextOpts.hasTouch = true;
       context = await browser.newContext(contextOpts as any);
       // Real devices boot slowly — first navigation can far exceed a local
       // browser, so give the context a generous default (matches ephemeral).
-      context.setDefaultTimeout(opts.browserStackDevice ? 120000 : 30000);
+      context.setDefaultTimeout(opts.browser_stack_device ? 120000 : 30000);
       page = await context.newPage();
     } else {
       const contextOpts: Record<string, unknown> = {
@@ -834,19 +932,30 @@ class SessionManager {
       });
       await warmUpFirstFrame(page, browserName);
     }
-    if (!opts.useBrowserStack) {
+    const closeLaunched = async () => {
+      if (server) {
+        untrackServer(server);
+        await browser.close().catch(() => {});
+        await server.close().catch(() => {});
+      } else if (!opts.attach_cdp) {
+        await browser.close().catch(() => {});
+      }
+    };
+    if (!opts.use_browser_stack) {
       try {
         await blockFileUrlsOutsideRoot(context, browserName);
       } catch (e) {
         // attach_cdp is Chromium-only and gets a route; only a browser we launched can end up here.
-        if (server) {
-          await browser.close().catch(() => {});
-          await server.close().catch(() => {});
-        }
+        await closeLaunched();
         throw e;
       }
     }
-    if (opts.attach_cdp) await emulateFocus(page, "main");
+    const tabId = this.newTabId();
+    if (opts.attach_cdp) {
+      await emulateFocus(page, tabId);
+      // The window keeps its size; the tab emulates the session's page size.
+      await page.setViewportSize(viewport);
+    }
     const pageInitScripts: Disposable[] = [];
     try {
       await applyMedia(page, media, !!opts.attach_cdp);
@@ -854,11 +963,10 @@ class SessionManager {
         if (opts.attach_cdp) pageInitScripts.push(await page.addInitScript(opts.init_script));
         else await context.addInitScript(opts.init_script);
       }
+      const targetUrl = toolContextStorage.getStore()?.targetUrl;
+      for (const hook of hooks) await hook(context, page, opts.tool_name ?? "", targetUrl);
     } catch (e) {
-      if (server) {
-        await browser.close().catch(() => {});
-        await server.close().catch(() => {});
-      }
+      await closeLaunched();
       throw e;
     }
 
@@ -878,17 +986,20 @@ class SessionManager {
       prompts.onDialog(dialog).catch(() => {});
     };
     context.on("dialog", onDialog);
-    await watchPrompts(prompts, page, "main");
+    await watchPrompts(prompts, page, tabId);
     if (opts.url) {
       // Navigation errors surface through the first interactive call rather
       // than failing session open; the page is still usable.
       await gotoUntilPrompt(prompts, page, opts.url);
     }
 
-    const tabId = "main";
     const session: Session = {
       id,
       browserName,
+      oneShot: !!opts.one_shot,
+      holdsSlot: !!opts.one_shot,
+      viewport,
+      tabViewports: new Map([[tabId, viewport]]),
       server,
       browser,
       context,
@@ -905,7 +1016,7 @@ class SessionManager {
       tracing: false,
       closing: false,
       isAttachCdp: !!opts.attach_cdp,
-      isBrowserStackRealDevice: !!(opts.useBrowserStack && opts.browserStackDevice),
+      isBrowserStackRealDevice: !!(opts.use_browser_stack && opts.browser_stack_device),
       attachCdp,
       sidecarDir: attachCdp ? (isWsl() ? winToWslPath(attachCdp.userDataDir) : attachCdp.userDataDir) : null,
       ownedPages: new Set(),
@@ -931,7 +1042,7 @@ class SessionManager {
         executable_path: opts.executable_path,
         user_data_dir: opts.user_data_dir,
         human_behavior: opts.human_behavior,
-        useBrowserStack: opts.useBrowserStack,
+        use_browser_stack: opts.use_browser_stack,
       },
       pauseFields: {
         viewport,
@@ -944,10 +1055,16 @@ class SessionManager {
     this.sessions.set(id, session);
     this.ensureJanitor();
     this.bindShutdownSignals();
+    // A session outlives the call that opened it, so that call's timeout mustn't kill it.
+    if (!session.oneShot) untrackServer(server);
+    // attach_cdp sessions disconnect without closing the browser; Playwright reports that the same way.
+    browser.on("disconnected", () => {
+      if (!session.closing) this.closeInternal(session, "browser_disconnected").catch(() => {});
+    });
 
     // Auto-track popup tabs. Without this, target="_blank" links and
     // window.open() calls create new Pages in the BrowserContext that our
-    // session.pages map never learns about — list_tabs / switch_tab go
+    // session.pages map never learns about, so tabs list / switch go
     // blind to them and the agent has to fall back to evaluate_script
     // window.open hacks. context.on('page') catches every popup;
     // page.on('close') catches external closes (user X-button, page.close).
@@ -959,7 +1076,7 @@ class SessionManager {
     // only popups whose opener is a page in OUR session.pages map.
     // Pages with no opener (rel=noopener, or sibling-server's main tabs
     // surfaced at attach time) are not claimed.
-    this.attachPageLifecycle(session, page, "main");
+    this.attachPageLifecycle(session, page, tabId);
     if (mainOpened) this.ownPage(session, page);
     // Close the tabs of sessions whose process died since the last check.
     await this.closeDeadTabs(session);
@@ -989,15 +1106,16 @@ class SessionManager {
         for (const p of session.pages.values()) {
           if (p === popupPage) return;
         }
-        const tid = this.nextAutoTabId(session);
+        const tid = this.newTabId();
         session.pages.set(tid, popupPage);
         session.pageOrder.push(tid);
-        // Do NOT auto-switch activeTabId — leave that to the caller via
-        // switch_tab. The agent gets visibility (list_tabs surfaces it)
+        // Do NOT auto-switch activeTabId; leave that to the caller via
+        // tabs action "switch". The agent gets visibility (tabs list surfaces it)
         // but explicit-attention semantics stay intact.
         this.attachPageLifecycle(session, popupPage, tid);
         this.ownPage(session, popupPage);
         logMediaFailure(applyMedia(popupPage, session.media, session.isAttachCdp), popupPage, tid);
+        logViewportFailure(this.sizeNewTab(session, tid, popupPage), popupPage, tid);
         // The popup's first page has already started, so the script runs from its next navigation.
         this.addTabInitScript(session, popupPage).catch((e) => {
           console.error(`[browser-mcp] could not add init_script to tab "${tid}" (${(e as Error).message})`);
@@ -1043,13 +1161,16 @@ class SessionManager {
     }
     page.on("close", () => {
       if (session.closing) return; // closeInternal handles its own teardown
+      if (session.pages.get(tabId) !== page) return; // re-keyed by addTab, or already removed
       if (session.ownedPages.delete(page)) this.syncOwnedTabs(session);
       session.pages.delete(tabId);
+      session.tabViewports.delete(tabId);
+      this.rememberClosedTab(tabId, session.id, "tab_closed");
       session.pageOrder = session.pageOrder.filter((t) => t !== tabId);
       if (session.activeTabId === tabId) {
-        // Fall back to the most-recently-added remaining tab, or "main"
-        // if everything is gone (the session will get reaped soon).
-        session.activeTabId = session.pageOrder[session.pageOrder.length - 1] ?? "main";
+        // Fall back to the most-recently-added remaining tab. With none
+        // left, the next call fails with the closed tab's reason.
+        session.activeTabId = session.pageOrder[session.pageOrder.length - 1] ?? tabId;
       }
     });
   }
@@ -1106,10 +1227,155 @@ class SessionManager {
 
   get(id: string): Session {
     const s = this.sessions.get(id);
-    if (!s || s.closing) {
-      throw new Error(`Session "${id}" not found or already closed.`);
-    }
+    if (!s || s.closing) throw new Error(this.missingSessionMessage(id));
     return s;
+  }
+
+  private missingSessionMessage(id: string): string {
+    const closed = this.closedSessions.get(id);
+    if (closed) {
+      return (
+        `Session "${id}" closed at ${new Date(closed.at).toISOString()} because ${CLOSE_REASONS[closed.reason] ?? closed.reason}. ` +
+        `Open a new one with open_session.`
+      );
+    }
+    return `Session "${id}" doesn't exist in this server. list_sessions shows the open ones; open_session opens a new one.`;
+  }
+
+  /** A new tab id, unique across every session of this server. */
+  private newTabId(): string {
+    for (;;) {
+      const id = `tab${++this.tabSeq}`;
+      if (!this.findTab(id)) return id;
+    }
+  }
+
+  private findTab(tab_id: string): { session: Session; page: Page } | null {
+    for (const s of this.sessions.values()) {
+      if (s.closing) continue;
+      const page = s.pages.get(tab_id);
+      if (page) return { session: s, page };
+    }
+    return null;
+  }
+
+  private rememberClosedTab(tab_id: string, session_id: string, reason: string): void {
+    this.closedTabs.set(tab_id, { reason, at: Date.now(), session_id });
+    while (this.closedTabs.size > CLOSED_HISTORY) this.closedTabs.delete(this.closedTabs.keys().next().value!);
+  }
+
+  private missingTabMessage(tab_id: string): string {
+    const closed = this.closedTabs.get(tab_id);
+    if (closed) {
+      const why = closed.reason === "tab_closed"
+        ? "the tab closed (tabs close, the page, or the user closed it)"
+        : `its session closed: ${CLOSE_REASONS[closed.reason] ?? closed.reason}`;
+      return `Tab "${tab_id}" of session "${closed.session_id}" closed at ${new Date(closed.at).toISOString()} because ${why}.`;
+    }
+    return `Tab "${tab_id}" doesn't exist in this server. list_sessions shows every session's tabs.`;
+  }
+
+  /**
+   * The session and tab a call targets: a tab alone (tab ids are unique
+   * across sessions), a session's active tab, or a session's tab. Throws
+   * with the reason when either is closed or they don't belong together.
+   */
+  resolve(session_id?: string, tab_id?: string): { session_id: string; tab_id: string; page: Page } {
+    if (!session_id && !tab_id) throw new Error("Pass session_id or tab_id.");
+    if (tab_id) {
+      const found = this.findTab(tab_id);
+      if (!found) {
+        if (session_id) this.get(session_id);
+        throw new Error(this.missingTabMessage(tab_id));
+      }
+      if (session_id && found.session.id !== session_id) {
+        this.get(session_id);
+        throw new Error(`Tab "${tab_id}" belongs to session "${found.session.id}", not "${session_id}". Pass only tab_id, or the right session_id.`);
+      }
+      return { session_id: found.session.id, tab_id, page: found.page };
+    }
+    const s = this.get(session_id!);
+    const page = s.pages.get(s.activeTabId);
+    if (!page) throw new Error(this.missingTabMessage(s.activeTabId));
+    return { session_id: s.id, tab_id: s.activeTabId, page };
+  }
+
+  /** True for a session one tool call opened and will close (OpenSessionOptions.one_shot). */
+  isOneShot(session_id: string): boolean {
+    return this.get(session_id).oneShot;
+  }
+
+  /** Turn a one-shot browser into an ordinary session that outlives its call. */
+  keep(session_id: string): void {
+    const s = this.get(session_id);
+    if (!s.oneShot) return;
+    this.checkSessionLimit();
+    s.oneShot = false;
+    s.lastActiveAt = Date.now();
+    untrackServer(s.server);
+    if (s.holdsSlot) {
+      s.holdsSlot = false;
+      releaseBrowserSlot();
+    }
+  }
+
+  /**
+   * Set the page size of one tab, or with no tab_id of every tab of the
+   * session and the tabs it opens later. Returns the tabs whose size changed.
+   */
+  async setViewport(session_id: string, tab_id: string | undefined, viewport: Viewport): Promise<string[]> {
+    const s = this.get(session_id);
+    if (!tab_id) s.viewport = viewport;
+    const targets = tab_id ? [tab_id] : [...s.pages.keys()];
+    const changed: string[] = [];
+    for (const tid of targets) {
+      const page = s.pages.get(tid);
+      if (!page) throw new Error(this.missingTabMessage(tid));
+      const current = s.tabViewports.get(tid);
+      if (current && current.width === viewport.width && current.height === viewport.height) continue;
+      await page.setViewportSize(viewport);
+      s.tabViewports.set(tid, viewport);
+      changed.push(tid);
+    }
+    this.touch(session_id);
+    return changed;
+  }
+
+  /** Give a tab the session's page size when it opens. */
+  private async sizeNewTab(s: Session, tid: string, page: Page): Promise<void> {
+    s.tabViewports.set(tid, s.viewport);
+    const own = page.viewportSize();
+    if (own && own.width === s.viewport.width && own.height === s.viewport.height) return;
+    await page.setViewportSize(s.viewport);
+  }
+
+  /**
+   * Open sessions, other than one-shot browsers, with a tab on this URL's
+   * origin: a one-shot call to it runs without their cookies or login.
+   */
+  sessionsOnOrigin(url: string): Array<{ session_id: string; tab_id: string }> {
+    let origin: string;
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      return [];
+    }
+    if (origin === "null") return [];
+    const out: Array<{ session_id: string; tab_id: string }> = [];
+    for (const s of this.sessions.values()) {
+      if (s.closing || s.oneShot) continue;
+      for (const [tid, p] of s.pages) {
+        try {
+          if (new URL(p.url()).origin === origin) {
+            out.push({ session_id: s.id, tab_id: tid });
+            break;
+          }
+        } catch {
+          // about:blank and other URLs without an origin
+        }
+      }
+    }
+    return out;
   }
 
   touch(id: string): void {
@@ -1124,6 +1390,7 @@ class SessionManager {
         tab_id: tid,
         url: p?.url() ?? "about:blank",
         active: tid === s.activeTabId,
+        viewport: s.tabViewports.get(tid) ?? s.viewport,
       };
     });
     const expires = Math.min(
@@ -1133,6 +1400,7 @@ class SessionManager {
     return {
       session_id: s.id,
       browser: s.browserName,
+      viewport: s.viewport,
       record_video: s.recordVideo,
       video_dir: s.videoDir,
       active_tab_id: s.activeTabId,
@@ -1149,14 +1417,19 @@ class SessionManager {
 
   list(): SessionInfo[] {
     return Array.from(this.sessions.values())
-      .filter((s) => !s.closing)
+      .filter((s) => !s.closing && !s.oneShot)
       .map((s) => this.info(s));
   }
 
-  async close(id: string): Promise<CloseResult> {
+  /** One session's info. */
+  describe(id: string): SessionInfo {
+    return this.info(this.get(id));
+  }
+
+  async close(id: string, reason = "manual"): Promise<CloseResult> {
     const s = this.sessions.get(id);
-    if (!s) throw new Error(`Session "${id}" not found.`);
-    return this.closeInternal(s, "manual");
+    if (!s) throw new Error(this.missingSessionMessage(id));
+    return this.closeInternal(s, reason);
   }
 
   /**
@@ -1183,8 +1456,7 @@ class SessionManager {
     const s = this.get(id);
     if (!s.isAttachCdp || !s.attachCdp) {
       throw new Error(
-        `close_browser: session "${id}" is not an attach_cdp session. ` +
-          `For Playwright-launched sessions, plain close_session is the correct teardown.`,
+        `kill_browser: session "${id}" is not an attach_cdp session, so close_session without kill_browser already closes its browser.`,
       );
     }
 
@@ -1196,7 +1468,7 @@ class SessionManager {
 
     // No sidecar — fall back to plain close. There's nothing to "force".
     if (!sidecar) {
-      const closed = await this.closeInternal(s, "close_browser");
+      const closed = await this.closeInternal(s, "kill_browser");
       return {
         session_id: id,
         killed: true,
@@ -1233,7 +1505,7 @@ class SessionManager {
     const ownClosedIds: string[] = [];
     for (const sx of ourSessionsHere) {
       try {
-        const r = await this.closeInternal(sx, "close_browser");
+        const r = await this.closeInternal(sx, "kill_browser");
         ownClosedIds.push(r.session_id);
       } catch { /* best-effort */ }
     }
@@ -1371,23 +1643,24 @@ class SessionManager {
 
     if (candidates.length === 0) {
       throw new Error(
-        `claim_tab: no unowned page matches "${opts.url_pattern}". ` +
+        `tabs claim: no unowned page matches "${opts.url_pattern}". ` +
           `Unowned page URLs in this context: ${unowned.map((p) => p.url()).join(", ") || "(none)"}.`,
       );
     }
 
     const idx = opts.target_index ?? 0;
     if (idx >= candidates.length) {
-      throw new Error(`claim_tab: target_index ${idx} out of range (${candidates.length} matches)`);
+      throw new Error(`tabs claim: target_index ${idx} out of range (${candidates.length} matches)`);
     }
     const page = candidates[idx];
 
-    const tid = this.nextAutoTabId(s);
+    const tid = this.newTabId();
     s.pages.set(tid, page);
     s.pageOrder.push(tid);
     this.attachPageLifecycle(s, page, tid);
     // Not awaited: a dialog no session answered may be open on the tab, and it holds the call.
     logMediaFailure(applyMedia(page, s.media, s.isAttachCdp), page, tid);
+    logViewportFailure(this.sizeNewTab(s, tid, page), page, tid);
     this.addTabInitScript(s, page).catch((e) => {
       console.error(`[browser-mcp] could not add init_script to tab "${tid}" (${(e as Error).message})`);
     });
@@ -1399,10 +1672,10 @@ class SessionManager {
    * Snapshot the session's storage state + launch options, then close it.
    *
    * Use case: an agent's automated flow hit a step that needs human input
-   * (post-login captcha, MFA prompt, age gate). pause_session captures the
+   * (post-login captcha, MFA prompt, age gate). close_session with save captures the
    * cookies/storage and closes the headless session; the human solves the
    * step in a separate headed instance launched with the snapshot via
-   * resume_session, then the automation continues with the updated state.
+   * open_session with snapshot, then the automation continues with the updated state.
    *
    * NOT supported on attach_cdp sessions — their state lives in the
    * underlying browser's User Data profile, not in a Playwright-managed
@@ -1416,19 +1689,19 @@ class SessionManager {
     const s = this.get(id);
     if (s.isAttachCdp) {
       throw new Error(
-        `pause_session: not supported on attach_cdp sessions — their state is in the underlying browser's profile. ` +
-          `Close the session normally; reattach with a fresh open_session({ attach_cdp: ... }) when ready.`,
+        `close_session save: not supported on attach_cdp sessions, because their state is in the browser's profile. ` +
+          `Close the session without save, and open a new one on the same profile (open_session with attach_cdp and user_data_dir) later.`,
       );
     }
     if (s.recordVideo) {
       throw new Error(
-        `pause_session: not supported when record_video is true (would truncate the video). ` +
-          `Close the session normally to finalize the recording, or open without record_video to enable pause/resume.`,
+        `close_session save: not supported with record_video, because it would cut the video short. ` +
+          `Close without save to finish the recording, or open the session without record_video.`,
       );
     }
     if (s.tracing) {
       throw new Error(
-        `pause_session: not supported while a trace is running. Call trace_stop({ session_id }) first.`,
+        `close_session save: not supported while a trace is running. Call trace with action "stop" first.`,
       );
     }
 
@@ -1440,7 +1713,8 @@ class SessionManager {
     const snapshot: SessionSnapshot = {
       storage_state: storageState,
       url,
-      viewport: s.pauseFields.viewport,
+      // The snapshot reopens the active tab, so it keeps that tab's size.
+      viewport: s.tabViewports.get(s.activeTabId) ?? s.viewport,
       user_agent: s.pauseFields.user_agent,
       locale: s.pauseFields.locale,
       timezone: s.pauseFields.timezone,
@@ -1461,7 +1735,7 @@ class SessionManager {
   }
 
   /**
-   * Reopen a session from a snapshot produced by pause_session.
+   * Reopen a session from a snapshot produced by close_session with save.
    *
    * Calls open() with the snapshot's storageState + viewport + user_agent /
    * locale / timezone + url. Returns a NEW session_id (the resumed session
@@ -1483,8 +1757,8 @@ class SessionManager {
     const snap = opts.snapshot;
     if (!snap || typeof snap !== "object" || !snap.storage_state || !snap.browser) {
       throw new Error(
-        `resume_session: snapshot is missing required fields (storage_state + browser at minimum). ` +
-          `Pass the exact object returned by pause_session.`,
+        `open_session snapshot: missing required fields (storage_state and browser at least). ` +
+          `Pass the snapshot object close_session with save returned, unchanged.`,
       );
     }
     return this.open({
@@ -1514,10 +1788,15 @@ class SessionManager {
 
   async addTab(id: string, tab_id?: string, url?: string): Promise<{ tab_id: string; url: string }> {
     const s = this.get(id);
-    const tid = tab_id ?? this.nextAutoTabId(s);
-    if (s.pages.has(tid)) {
-      throw new Error(`Tab "${tid}" already exists in session.`);
+    if (tab_id !== undefined) {
+      const owner = this.findTab(tab_id);
+      if (owner) {
+        throw new Error(
+          `Tab id "${tab_id}" is already used by session "${owner.session.id}". Tab ids are unique across sessions; pick another or omit tab_id.`,
+        );
+      }
     }
+    const tid = tab_id ?? this.newTabId();
     // newPage() fires context.on('page') — but that handler would auto-assign
     // a tab id from nextAutoTabId() (potentially a different one than the
     // caller-supplied tab_id). Pre-seed the map with our chosen tid so the
@@ -1541,6 +1820,7 @@ class SessionManager {
     this.ownPage(s, page);
     if (s.isAttachCdp) await emulateFocus(page, tid);
     await applyMedia(page, s.media, s.isAttachCdp);
+    await this.sizeNewTab(s, tid, page);
     await this.addTabInitScript(s, page);
     if (url) {
       await watchPrompts(s.prompts, page, tid);
@@ -1551,10 +1831,7 @@ class SessionManager {
   }
 
   async switchTab(id: string, tab_id: string): Promise<void> {
-    const s = this.get(id);
-    if (!s.pages.has(tab_id)) {
-      throw new Error(`Tab "${tab_id}" not found in session.`);
-    }
+    const s = this.get(this.resolve(id, tab_id).session_id);
     s.activeTabId = tab_id;
     const page = s.pages.get(tab_id)!;
     // Windows attach_cdp: tracked tabs keep drawing through keepPageRendering,
@@ -1577,7 +1854,7 @@ class SessionManager {
       try {
         setBrowserWindows(s.windowPid, "sweep");
       } catch (e) {
-        console.error(`[browser-mcp] switch_tab: could not give focus back after selecting the tab (${(e as Error).message})`);
+        console.error(`[browser-mcp] tabs switch: could not give focus back after selecting the tab (${(e as Error).message})`);
       }
     }
     this.touch(id);
@@ -1610,7 +1887,7 @@ class SessionManager {
     }
     this.touch(id);
     if (state === "show") {
-      // switch_tab leaves Edge's selected tab alone, so select the session's
+      // tabs switch leaves Edge's selected tab alone, so select the session's
       // active tab before the user sees the window.
       try {
         await this.getPage(id).bringToFront();
@@ -1660,28 +1937,25 @@ class SessionManager {
     return { media: s.media, applies_after_dialog: afterDialog };
   }
 
-  async closeTab(id: string, tab_id: string): Promise<void> {
-    const s = this.get(id);
+  async closeTab(id: string | undefined, tab_id: string): Promise<void> {
+    const { session_id, page } = this.resolve(id, tab_id);
+    const s = this.get(session_id);
     if (s.pages.size <= 1) {
       throw new Error("Can't close the last tab — close the session instead.");
     }
-    const page = s.pages.get(tab_id);
-    if (!page) throw new Error(`Tab "${tab_id}" not found.`);
-    try { await page.close(); } catch { /* ignore */ }
     s.pages.delete(tab_id);
+    s.tabViewports.delete(tab_id);
+    this.rememberClosedTab(tab_id, s.id, "tab_closed");
+    try { await page.close(); } catch { /* ignore */ }
     s.pageOrder = s.pageOrder.filter((t) => t !== tab_id);
     if (s.activeTabId === tab_id) {
       s.activeTabId = s.pageOrder[s.pageOrder.length - 1];
     }
-    this.touch(id);
+    this.touch(s.id);
   }
 
-  getPage(session_id: string, tab_id?: string): Page {
-    const s = this.get(session_id);
-    const tid = tab_id ?? s.activeTabId;
-    const page = s.pages.get(tid);
-    if (!page) throw new Error(`Tab "${tid}" not found in session.`);
-    return page;
+  getPage(session_id: string | undefined, tab_id?: string): Page {
+    return this.resolve(session_id, tab_id).page;
   }
 
   getContext(session_id: string): BrowserContext {
@@ -1697,8 +1971,8 @@ class SessionManager {
   }
 
   /** The prompt tracker and the tab a call targets, or null when the session doesn't exist. */
-  promptTarget(session_id: string, tab_id?: string): { prompts: PromptTracker; tabId: string } | null {
-    const s = this.sessions.get(session_id);
+  promptTarget(session_id: string | undefined, tab_id?: string): { prompts: PromptTracker; tabId: string } | null {
+    const s = session_id ? this.sessions.get(session_id) : tab_id ? this.findTab(tab_id)?.session : undefined;
     if (!s || s.closing) return null;
     return { prompts: s.prompts, tabId: tab_id ?? s.activeTabId };
   }
@@ -1714,13 +1988,13 @@ class SessionManager {
     const open = Object.fromEntries(
       Object.entries({ ...s.openFields, ...s.media }).filter(([, v]) => v !== undefined),
     ) as OpenSessionOptions;
-    if (open.useBrowserStack) {
-      throw new Error("watch_page doesn't work on BrowserStack sessions: the watcher would keep a BrowserStack session open all the time.");
+    if (open.use_browser_stack) {
+      throw new Error("watches watch doesn't work on BrowserStack sessions: the watcher would keep a BrowserStack session open all the time.");
     }
     if (open.attach_cdp === true && !open.user_data_dir) {
       throw new Error(
         "This attach_cdp session uses a temporary profile that's deleted when the session closes, so a watcher couldn't open it logged in. " +
-          "Open the session with user_data_dir (a profile folder that stays), log in, and call watch_page on that session.",
+          "Open the session with user_data_dir (a profile folder that stays), log in, and call watches with action \"watch\" on that session.",
       );
     }
     if (s.isAttachCdp) return { open };
@@ -1740,18 +2014,11 @@ class SessionManager {
     this.get(session_id).tracing = on;
   }
 
-  private nextAutoTabId(s: Session): string {
-    for (let n = 2; n < 10000; n++) {
-      const id = `tab${n}`;
-      if (!s.pages.has(id)) return id;
-    }
-    return randomUUID();
-  }
-
   private async reap() {
     const now = Date.now();
     for (const s of this.sessions.values()) {
-      if (s.closing) continue;
+      // A one-shot browser closes when its call ends.
+      if (s.closing || s.oneShot) continue;
       const idleAge = now - s.lastActiveAt;
       const wallAge = now - s.createdAt;
       if (idleAge > s.idleTTLMs) {
@@ -1775,6 +2042,14 @@ class SessionManager {
     }
     s.closing = true;
     this.sessions.delete(s.id);
+    this.closedSessions.set(s.id, { reason, at: Date.now(), session_id: s.id });
+    while (this.closedSessions.size > CLOSED_HISTORY) this.closedSessions.delete(this.closedSessions.keys().next().value!);
+    for (const tid of s.pages.keys()) this.rememberClosedTab(tid, s.id, reason);
+    if (s.holdsSlot) {
+      s.holdsSlot = false;
+      releaseBrowserSlot();
+    }
+    untrackServer(s.server);
     s.context.off("dialog", s.onDialog);
     await s.prompts.dispose();
     await s.downloads.dispose();
@@ -1816,12 +2091,12 @@ class SessionManager {
       // The connection stays open, so drop the file-root route, which also
       // turns the HTTP cache back on in the profile's tabs.
       await s.context.unrouteAll({ behavior: "ignoreErrors" }).catch(() => {});
-      // Tabs that stay open (claimed, or the user's own) would keep the media settings.
+      // Tabs that stay open (claimed, or the user's own) would keep the media settings and the page size.
+      const openPages = [...s.pages.values()].filter((p) => !p.isClosed());
       if (Object.keys(s.media).length > 0) {
-        await Promise.all(
-          [...s.pages.values()].filter((p) => !p.isClosed()).map((p) => p.emulateMedia(STOP_EMULATING_MEDIA).catch(() => {})),
-        );
+        await Promise.all(openPages.map((p) => p.emulateMedia(STOP_EMULATING_MEDIA).catch(() => {})));
       }
+      await Promise.all(openPages.map((p) => stopEmulatingViewport(p).catch(() => {})));
       await Promise.all(s.pageInitScripts.map((d) => d.dispose().catch(() => {})));
       const owned = [...s.ownedPages].filter((p) => !p.isClosed());
       if (owned.length > 0 && s.context.pages().some((p) => !s.ownedPages.has(p))) {
@@ -1840,11 +2115,9 @@ class SessionManager {
         }
       }
     } else {
-      try { await s.context.close(); } catch { /* ignore */ }
-      try { await s.browser.close(); } catch { /* ignore */ }
-      if (s.server) {
-        try { await s.server.close(); } catch { /* ignore */ }
-      }
+      // Bounded: a browser that stopped answering mustn't hold the call (or a one-shot slot) forever.
+      await closeBrowserGracefully(s.browser);
+      if (s.server) await closeServerBounded(s.server);
     }
     trimMemoryWhenIdle();
 

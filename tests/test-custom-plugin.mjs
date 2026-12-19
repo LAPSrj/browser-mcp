@@ -122,7 +122,7 @@ const tools = {};
 customPlugin.register(
   {
     registerTool: (def) => { tools[def.name] = def; },
-    core: { getSessionPage: (id, tab) => sessionManager.getPage(id, tab) },
+    config: {},
   },
   { configFile: writeConfig("good.json", config) },
 );
@@ -190,11 +190,29 @@ try {
   sessionManager.setTracing(session.session_id, true);
   r = await call("login", { account: "a1", user_selector: "#user" });
   sessionManager.setTracing(session.session_id, false);
-  check(r.isError && /trace_stop/.test(text(r)), "refused while tracing", text(r));
+  check(r.isError && /Stop it first \(trace/.test(text(r)), "refused while tracing", text(r));
 
   await live.goto(`${base}/redirect-soon`);
   r = await call("login", { account: "sleepy", user_selector: "#user" });
   check(r.isError && /moved to another site/.test(text(r)), "origin change during the command is refused", text(r));
+
+  console.log("\n=== 8. Page targets ===");
+  await live.goto(`${base}/login`);
+  const tabId = sessionManager.list()[0].active_tab_id;
+  const direct = (name, args) => tools[name].handler(args).catch((e) => ({ content: [{ text: e.message }], isError: true }));
+  r = await direct("login", { tab_id: tabId, account: "a1", user_selector: "#user" });
+  check(!r.isError && await live.inputValue("#user") === `username:${SECRET}`, "tab_id alone finds the session's tab", text(r));
+  r = await direct("list", { url: `${base}/login` });
+  check(!r.isError && JSON.parse(r.content[0].text)[0].site === "127.0.0.1", "a return tool runs in a one-shot browser at url", text(r));
+  check(/session .* has a tab on/.test(text(r)), "the one-shot call names the session on the same site", text(r));
+  r = await direct("login", { url: `${base}/login`, account: "a1", user_selector: "#user" });
+  check(!r.isError && /closed when this call ended/.test(text(r)), "a one-shot fill says the typed value is gone", text(r));
+  check(sessionManager.list().length === 1, "the one-shot browsers closed");
+  r = await direct("login", { session_id: session.session_id, keep_session: true, account: "a1", user_selector: "#user" });
+  check(r.isError && /keep_session sets up a new browser.*open_session/.test(text(r)), "keep_session with a session is refused", text(r));
+  r = await direct("list", {});
+  check(r.isError && /needs a page/.test(text(r)), "no url, session_id or tab_id is refused", text(r));
+  check(/"viewport" is reserved/.test(tool({ description: "x", run: ["a"], output: "return", params: { viewport: { description: "v" } } })), "page-target names are reserved params");
 } finally {
   await sessionManager.close(session.session_id);
   server.close();

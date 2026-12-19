@@ -23,9 +23,8 @@ const refPath = path.join(tmpDir, "ref.png");
 await page.screenshot({ path: refPath });
 await browser.close();
 
-const { compareScreenshotTool } = await import("../../dist/plugins/dev/tools/compare-screenshot.js");
-const { compareElementTool } = await import("../../dist/plugins/dev/tools/compare-element.js");
-const { domQueryTool } = await import("../../dist/plugins/dev/tools/dom-query.js");
+const { compareTool } = await import("../../dist/plugins/dev/tools/compare.js");
+const { domQueryTool } = await import("../../dist/core/dom-query.js");
 const { domSnapshotTool } = await import("../../dist/plugins/dev/tools/dom-snapshot.js");
 
 let pass = 0, fail = 0;
@@ -43,70 +42,33 @@ function lastJSON(r) {
   return null;
 }
 
-// Strip volatile bits (timestamps in filenames, durations) so we can compare
-// two runs of the same tool by content shape.
+// Strip volatile bits (timestamps in filenames) so we can compare two runs
+// of the same tool by content shape.
 function normalizeForCompare(text) {
-  return text
-    .replace(/\d{4}-\d{2}-\d{2}T[\d-]+Z/g, "TIMESTAMP")
-    .replace(/_chromium_TIMESTAMP\.png/g, "_chromium.png");
+  return text.replace(/\d{4}-\d{2}-\d{2}T[\d-]+Z/g, "TIMESTAMP");
 }
 
-// ---------- compare_screenshot: parity + override ----------
-console.log("\n=== compare_screenshot: parity ===");
+// ---------- compare: parity + override ----------
+console.log("\n=== compare: parity ===");
+const sides = { actual: { url: testHtml }, expected: { image: refPath }, output_dir: tmpDir };
 {
-  const profileResult = await compareScreenshotTool({
-    url: testHtml,
-    referenceImage: refPath,
-    outputDir: tmpDir,
-    profile: "walker",
-  });
-  const explicitResult = await compareScreenshotTool({
-    url: testHtml,
-    referenceImage: refPath,
-    outputDir: tmpDir,
-    summaryOnly: true,
-    clustersTopN: 3,
-  });
-  const a = normalizeForCompare(joinText(profileResult));
-  const b = normalizeForCompare(joinText(explicitResult));
-  check(a === b, "profile:'walker' parity with explicit summaryOnly+clustersTopN", `\nA:\n${a}\n---\nB:\n${b}`);
+  const a = normalizeForCompare(joinText(await compareTool({ ...sides, profile: "walker" })));
+  const b = normalizeForCompare(joinText(await compareTool({ ...sides, summary_only: true, clusters_top_n: 3 })));
+  check(a === b, "profile:'walker' parity with explicit summary_only+clusters_top_n", `\nA:\n${a}\n---\nB:\n${b}`);
 }
 
-console.log("\n=== compare_screenshot: caller overrides profile ===");
+console.log("\n=== compare: caller overrides profile ===");
 {
-  // Profile would set summaryOnly:true; caller overrides to false.
-  const result = await compareScreenshotTool({
-    url: testHtml,
-    referenceImage: refPath,
-    outputDir: tmpDir,
-    profile: "walker",
-    summaryOnly: false,
-  });
-  const text = joinText(result);
-  // Full mode includes "Diff preview" and "Element box" — neither in summary mode.
-  check(/Diff preview \(small\):/.test(text), "caller summaryOnly:false beats profile (full mode active)");
+  // Profile would set summary_only: true; the caller overrides it.
+  const j = lastJSON(await compareTool({ ...sides, profile: "walker", summary_only: false }));
+  check(typeof j.diff_preview === "string", "caller summary_only:false beats profile (full mode active)");
 }
 
-// ---------- compare_element: parity + override ----------
-console.log("\n=== compare_element: parity ===");
+console.log("\n=== compare (element): parity ===");
 {
-  const profileResult = await compareElementTool({
-    url: testHtml,
-    referenceImage: refPath,
-    selector: ".heading",
-    outputDir: tmpDir,
-    profile: "walker",
-  });
-  const explicitResult = await compareElementTool({
-    url: testHtml,
-    referenceImage: refPath,
-    selector: ".heading",
-    outputDir: tmpDir,
-    summaryOnly: true,
-    clustersTopN: 3,
-  });
-  const a = normalizeForCompare(joinText(profileResult));
-  const b = normalizeForCompare(joinText(explicitResult));
+  const el = { actual: { url: testHtml, viewport: { width: 1024, height: 768 }, selector: ".heading" }, expected: { image: refPath, crop_to_other_side: true }, output_dir: tmpDir };
+  const a = normalizeForCompare(joinText(await compareTool({ ...el, profile: "walker" })));
+  const b = normalizeForCompare(joinText(await compareTool({ ...el, summary_only: true, clusters_top_n: 3 })));
   check(a === b, "profile:'walker' parity with explicit equivalent (element)", `\nA:\n${a}\n---\nB:\n${b}`);
 }
 
@@ -153,7 +115,7 @@ console.log("\n=== dom_query: per-query fields override profile ===");
 console.log("\n=== dom_snapshot: parity ===");
 {
   const profileResult = await domSnapshotTool({ url: testHtml, profile: "walker" });
-  const explicitResult = await domSnapshotTool({ url: testHtml, summaryOnly: true });
+  const explicitResult = await domSnapshotTool({ url: testHtml, summary_only: true });
   const a = normalizeForCompare(joinText(profileResult));
   const b = normalizeForCompare(joinText(explicitResult));
   check(a === b, "profile:'walker' parity with explicit summaryOnly:true (dom_snapshot)");

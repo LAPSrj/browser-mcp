@@ -3,7 +3,8 @@ import fs from "node:fs";
 
 // Usage: node test-design-audit.mjs <input.json>
 // Input JSON should match the DesignAuditParams interface.
-// Example: { "url": "http://localhost:8080/test/hero/manual/", "referenceImage": "ref.png", "rootSelector": ".block", "elements": [...] }
+// Example: { "actual": { "url": "http://localhost:8080/test/hero/manual/", "selector": ".block" }, "expected": { "image": "ref.png" }, "elements": [...] }
+// Leave out expected to run only the CSS and layout checks.
 
 const inputPath = process.argv[2];
 if (!inputPath) {

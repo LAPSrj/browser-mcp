@@ -2,7 +2,7 @@
 // attach_cdp launches the browser hidden: a transparent, click-through tool
 // window (no taskbar button, no Alt+Tab entry) sized to the screen's work
 // area, which never takes focus and keeps drawing. Checks that state, the
-// screenshots, open_tab + switch_tab, set_window show/hide, and a second
+// screenshots, tabs open + switch, set_window show/hide, and a second
 // session attached through the browser's endpoint URL.
 //
 // Needs a focused window on the desktop (the terminal running this test): the
@@ -168,10 +168,18 @@ try {
   checkHidden(s1, "after open");
 
   const page = sessionManager.getPage(id);
-  const size = await page.evaluate(() => ({
-    x: screenX, y: screenY, w: outerWidth, h: outerHeight,
-    ax: screen.availLeft, ay: screen.availTop, aw: screen.availWidth, ah: screen.availHeight,
-  }));
+  const inner = await page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+  check(inner.w === 1440 && inner.h === 900, "the tab's page area is the session's 1440x900, whatever the window size", JSON.stringify(inner));
+  // The tab emulates its page size, which also changes what screen.* reports,
+  // so read the window from the browser and the work area in a tab the
+  // session doesn't own (no emulation).
+  const cdp = await page.context().newCDPSession(page);
+  const { bounds } = await cdp.send("Browser.getWindowForTarget");
+  await cdp.detach();
+  const probe = await page.context().newPage();
+  const area = await probe.evaluate(() => ({ ax: screen.availLeft, ay: screen.availTop, aw: screen.availWidth, ah: screen.availHeight }));
+  await probe.close();
+  const size = { x: bounds.left, y: bounds.top, w: bounds.width, h: bounds.height, ...area };
   const sized = Math.abs(size.x - size.ax) <= 2 && Math.abs(size.y - size.ay) <= 2 &&
     Math.abs(size.w - size.aw) <= 2 && Math.abs(size.h - size.ah) <= 2;
   check(sized, "window covers the screen's work area", JSON.stringify(size));
@@ -189,20 +197,20 @@ try {
   await screenshotsWork(page, 3, "hidden");
   checkHidden(windowState(tag), "after navigate + screenshots");
 
-  console.log("\n=== open_tab + switch_tab ===");
+  console.log("\n=== tabs open + switch ===");
   const first = sessionManager.list().find((x) => x.session_id === id)?.active_tab_id;
   const tab = await sessionManager.addTab(id, undefined, "data:text/html,<h1>tab2</h1>");
   await sessionManager.switchTab(id, tab.tab_id);
   if (first) await sessionManager.switchTab(id, first);
   await new Promise((r) => setTimeout(r, 1000));
-  checkHidden(windowState(tag), "after open_tab + switch_tab");
+  checkHidden(windowState(tag), "after tabs open + switch");
   for (const [label, p] of [["switched-back tab", page], ["new tab", sessionManager.getPage(id, tab.tab_id)]]) {
     let shot = null;
     try { shot = await p.screenshot({ timeout: 5000 }); } catch (e) { shot = e; }
     check(Buffer.isBuffer(shot), `screenshot of ${label} succeeds`, String(shot?.message ?? ""));
   }
 
-  console.log("\n=== open_tab tabs share one window and screenshot in the background ===");
+  console.log("\n=== opened tabs share one window and screenshot in the background ===");
   const colors = ["0,200,0", "0,0,255"];
   const bgTabs = [];
   for (const color of colors) {

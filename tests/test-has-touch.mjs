@@ -7,13 +7,13 @@
 // so those rules never apply. Checked over MCP stdio against dist/index.js with
 // the dev plugin loaded (the way build-block verify calls it):
 //
-// 1. Every tool that exposes useBrowserStack also exposes has_touch.
+// 1. Every tool that exposes use_browser_stack also exposes has_touch.
 // 2. One-shot evaluate_script at a phone viewport: without has_touch the touch
 //    queries don't match; with it they all match and a (pointer: coarse) rule
 //    sets the element size. Chromium, Firefox and WebKit.
 // 3. open_session with has_touch: the session's page matches the touch queries,
 //    also after a full-page screenshot of a page taller than the viewport.
-// 4. pause_session / resume_session keeps has_touch.
+// 4. close_session({ save }) / open_session({ snapshot }) keeps has_touch.
 // 5. has_touch with attach_cdp is an error (it reuses an existing context).
 // Launches Playwright browsers.
 import os from "node:os";
@@ -74,7 +74,7 @@ try {
   // -------------------------------------------------------------------------
   console.log("1. tool schemas");
   const { tools } = await client.listTools();
-  const ephemeral = tools.filter((t) => "useBrowserStack" in (t.inputSchema.properties ?? {}));
+  const ephemeral = tools.filter((t) => "use_browser_stack" in (t.inputSchema.properties ?? {}));
   const missing = ephemeral.filter((t) => !("has_touch" in t.inputSchema.properties)).map((t) => t.name);
   check(ephemeral.length > 10 && missing.length === 0, `has_touch on all ${ephemeral.length} ephemeral tools`, missing);
 
@@ -117,11 +117,11 @@ try {
 
   // -------------------------------------------------------------------------
   console.log("4. pause / resume");
-  const paused = await client.callTool({ name: "pause_session", arguments: { session_id: sid } });
+  const paused = await client.callTool({ name: "close_session", arguments: { session_id: sid, save: true } });
   const snapshot = JSON.parse(text(paused)).snapshot;
   check(snapshot?.has_touch === true, "snapshot records has_touch", snapshot);
-  const resumed = await client.callTool({ name: "resume_session", arguments: { snapshot } });
-  check(!resumed.isError, "resume_session", text(resumed));
+  const resumed = await client.callTool({ name: "open_session", arguments: { snapshot } });
+  check(!resumed.isError, "open_session with the snapshot", text(resumed));
   const rid = JSON.parse(text(resumed)).session_id;
   const r = await client.callTool({ name: "evaluate_script", arguments: { session_id: rid, script: PROBE } });
   check(touchOn(evalJson(r)), "resumed session still matches the touch queries", text(r));

@@ -131,12 +131,12 @@ console.log("\n=== Test 4: exclude scoping ===");
 // ===========================================================================
 // 5. summaryOnly — no per-violation detail.
 // ===========================================================================
-console.log("\n=== Test 5: summaryOnly returns counts only ===");
+console.log("\n=== Test 5: summary_only returns counts only ===");
 {
-  const res = await axeAuditTool({ url: FIXTURE, summaryOnly: true });
+  const res = await axeAuditTool({ url: FIXTURE, summary_only: true });
   const body = parseJson(res);
-  check(typeof body.counts === "object", "summary returned at top level");
-  check(body.violations === undefined, "no violations array when summaryOnly");
+  check(typeof body.summary?.counts === "object", "summary returned");
+  check(body.violations === undefined, "no violations array when summary_only");
 }
 
 // ===========================================================================
@@ -144,10 +144,13 @@ console.log("\n=== Test 5: summaryOnly returns counts only ===");
 // ===========================================================================
 console.log("\n=== Test 6: validation — no session_id and no url ===");
 {
-  const res = await axeAuditTool({});
-  check(res.isError === true, "isError set");
-  const txt = res.content.find((c) => c.type === "text")?.text ?? "";
-  check(txt.toLowerCase().includes("url"), "error message mentions url", txt);
+  let txt = "";
+  try {
+    await axeAuditTool({});
+  } catch (e) {
+    txt = e.message;
+  }
+  check(txt.includes("url") && txt.includes("session_id"), "error names url and session_id", txt);
 }
 
 console.log(`\n=== Summary: ${pass} passed, ${fail} failed ===`);

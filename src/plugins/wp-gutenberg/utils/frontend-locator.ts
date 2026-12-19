@@ -1,10 +1,11 @@
 import type { Page } from "playwright";
 import type { BlockFrontendHints } from "./wp-data.js";
+import { locate } from "../../../utils/frames.js";
 
 export interface FrontendBlockMatch {
   /** Full outerHTML of the matched element. */
   html: string;
-  /** The CSS selector string that matched. */
+  /** The selector that matched: the caller's (frame-prefixed when found in an iframe) or a block class. */
   matchedBy: string;
   /** Class list on the matched element. */
   classes: string[];
@@ -31,14 +32,25 @@ export interface FrontendLookupResult {
  */
 export async function findBlockOnFrontend(
   page: Page,
-  hints: BlockFrontendHints,
+  hints: BlockFrontendHints | null,
   overrideSelector?: string,
 ): Promise<FrontendLookupResult> {
   const selectors: string[] = [];
 
+  // The caller's selector takes the full syntax (role=, text=, >>> into iframes).
   if (overrideSelector) {
+    const { locator, selector } = await locate(page, overrideSelector);
+    const found = await locator
+      .evaluateAll((els) => els.map((el) => ({ html: el.outerHTML, classes: Array.from(el.classList) })))
+      .catch(() => [] as Array<{ html: string; classes: string[] }>);
+    if (found.length > 0) {
+      return { matches: found.map((f) => ({ ...f, matchedBy: selector })), triedSelectors: [selector] };
+    }
     selectors.push(overrideSelector);
   }
+  if (!hints) return { matches: [], triedSelectors: selectors };
+  const tried = [...selectors];
+  selectors.length = 0;
   if (hints.defaultClassName) {
     selectors.push(`.${cssEscape(hints.defaultClassName)}`);
   }
@@ -59,7 +71,7 @@ export async function findBlockOnFrontend(
   }
 
   if (selectors.length === 0) {
-    return { matches: [], triedSelectors: [] };
+    return { matches: [], triedSelectors: tried };
   }
 
   const matches = await page.evaluate(
@@ -89,7 +101,7 @@ export async function findBlockOnFrontend(
     selectors,
   );
 
-  return { matches, triedSelectors: selectors };
+  return { matches, triedSelectors: [...tried, ...selectors] };
 }
 
 /**

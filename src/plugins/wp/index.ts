@@ -49,18 +49,17 @@ const wpPlugin: ScreenshotPlugin = {
     ctx.registerMode(
       "wordpress",
       [autoSiteHook],
-      "Authenticated WordPress session — injects the cached wp-admin cookie " +
-        "into the browser context. Unlocks /wp-admin/* pages, authenticated " +
-        "REST endpoints, and post preview URLs for any tool. Picks the site the " +
-        "call's full url belongs to, or the first site for a relative url. " +
-        `Sites: ${siteList}.`,
+      "Logged-in WordPress browser: adds the cached wp-admin cookie when the call opens a browser " +
+        "(a page tool without session_id or tab_id, or open_session). Unlocks /wp-admin/* pages, authenticated " +
+        "REST endpoints and post preview URLs. Picks the site the call's full url belongs to, " +
+        `or the first site for a relative url. Sites: ${siteList}.`,
     );
 
     for (const site of sites.list) {
       ctx.registerMode(
         `wordpress:${site.name}`,
         [siteAuthHook(site)],
-        `Authenticated WordPress session for ${site.name} (${site.url}), whatever the call's url.`,
+        `Logged-in WordPress browser for ${site.name} (${site.url}), whatever the call's url.`,
       );
     }
   },

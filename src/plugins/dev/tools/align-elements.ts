@@ -1,56 +1,33 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import pixelmatch from "pixelmatch";
 import { PNG } from "pngjs";
-import type { Page } from "playwright";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
+import type { Locator, Page } from "playwright";
 import { saveFile, generateFilename } from "../../../utils/file.js";
-import { createPreviewBuffer } from "../../../utils/resize.js";
-import { collectMaskRegions, applyMask, type IgnoreElement, type MaskRegion } from "../../../utils/mask.js";
-import { findDiffClusters } from "../../../utils/diff-clusters.js";
+import { applyMask, type MaskRegion } from "../../../utils/mask.js";
+import { flattenPair } from "../../../utils/flatten-alpha.js";
 import { clusterShiftRadius, findBestShift, groupSimilarShifts, type BBox } from "../../../utils/diff-shift.js";
-import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
-import type { CompareMode } from "./visual-diff.js";
-import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
+import { captureArea } from "../../../utils/capture.js";
+import { resolveLocator } from "../../../utils/locator.js";
+import { diffImages, diffResultFields, diffSummaryLine, type DiffSettings, type ImageDiff } from "../../../utils/diff.js";
+import { loadSides, finishSides, checkSide, isLiveSide, type CompareSide } from "../../../utils/compare-side.js";
+import { json, withNotes, type ToolResult } from "../../../utils/result.js";
+import { firstMatch } from "./first-match.js";
 
-export interface AlignElementsParams extends BrowserStackTarget {
-  background?: string;
-  url: string;
-  referenceImage: string;
+export interface AlignElementsParams extends DiffSettings {
+  actual?: CompareSide;
+  expected?: CompareSide;
   scope?: string;
   selectors?: string[];
-  refineRadius?: number;
-  maxRadius?: number;
-  uniformityTolerance?: number;
-  minImprovement?: number;
-  applyTransform?: boolean;
-  topClusters?: number;
-  browser?: string;
-  viewport?: { width: number; height: number };
-  actions?: AnyAction[];
-  outputDir?: string;
-  mode?: CompareMode;
-  threshold?: number;
-  waitForNetworkIdle?: boolean;
-  useBrowserStack?: boolean;
-  delay?: number;
-  ignoreImages?: boolean;
-  ignoreBackgrounds?: boolean;
-  ignoreAllImages?: boolean;
-  ignoreText?: boolean;
-  ignoreElements?: IgnoreElement[];
-  ignoreRegions?: Array<{ x: number; y: number; width: number; height: number; mode?: "invisible" | "position-only"; reason?: string }>;
-  summaryOnly?: boolean;
+  refine_radius?: number;
+  max_radius?: number;
+  uniformity_tolerance?: number;
+  min_improvement?: number;
+  apply_transform?: boolean;
+  top_clusters?: number;
+  ignore_regions?: Array<{ x: number; y: number; width: number; height: number; mode?: "invisible" | "position-only"; reason?: string }>;
+  summary_only?: boolean;
+  output_dir?: string;
   profile?: "walker";
 }
-
-const WALKER_PROFILE_ALIGN: Partial<AlignElementsParams> = {
-  summaryOnly: true,
-  topClusters: 5,
-};
 
 const DATA_ATTR = "data-align-id";
 
@@ -69,197 +46,141 @@ interface NamedAncestor {
 }
 
 interface PerElementResult {
-  alignId: string;
-  selector: string;
+  align_id: string;
+  element: string;
   tag: string;
   id: string | null;
   classes: string[];
   /** Nearest ancestor with an id or class. Set only when the element itself has neither. */
-  nearestNamedAncestor?: NamedAncestor;
+  nearest_named_ancestor?: NamedAncestor;
+  /** The element's box in actual's image px. */
   bbox: BBox;
   delta: { x: number; y: number };
-  predictedRadius: number;
-  baselineDiff: number;     // 0..1 SAD-normalised
-  alignedDiff: number;      // 0..1 SAD-normalised
+  search_radius: number;
+  baseline_score: number; // 0..1 SAD-normalised
+  aligned_score: number; // 0..1 SAD-normalised
   improvement: number;
   classification: AlignClassification;
   warnings: string[];
-  parentCommittedAt?: string;
+  committed_at?: string;
 }
 
-export async function alignElementsTool(rawParams: AlignElementsParams) {
-  const params = rawParams.profile === "walker"
-    ? { ...WALKER_PROFILE_ALIGN, ...rawParams }
-    : rawParams;
+/** A copy of an image on a width x height canvas, top-left aligned; the rest transparent. */
+function padTo(src: PNG, width: number, height: number): PNG {
+  const dst = new PNG({ width, height });
+  dst.data.fill(0);
+  for (let y = 0; y < src.height; y++) {
+    src.data.copy(dst.data, (y * width) << 2, (y * src.width) << 2, ((y + 1) * src.width) << 2);
+  }
+  return dst;
+}
+
+const copyPng = (p: PNG) => {
+  const c = new PNG({ width: p.width, height: p.height });
+  p.data.copy(c.data);
+  return c;
+};
+
+export async function alignElementsTool(rawParams: AlignElementsParams): Promise<ToolResult> {
+  const params: AlignElementsParams = rawParams.profile === "walker" ? { summary_only: true, top_clusters: 5, ...rawParams } : rawParams;
   const {
-    url,
-    referenceImage,
-    scope = "body",
+    scope,
     selectors,
-    refineRadius = 3,
-    maxRadius = 60,
-    uniformityTolerance = 2,
-    minImprovement = 0.005,
-    applyTransform = true,
-    topClusters = 12,
-    browser = "chromium",
-    actions = [],
-    outputDir = ".browser",
-    mode = "design",
-    waitForNetworkIdle = true,
-    useBrowserStack = false,
-    delay = 0,
-    ignoreImages,
-    ignoreBackgrounds,
-    ignoreAllImages,
-    ignoreText,
-    ignoreElements,
-    ignoreRegions,
-    summaryOnly = false,
+    refine_radius: refineRadius = 3,
+    max_radius: maxRadius = 60,
+    uniformity_tolerance: uniformityTolerance = 2,
+    min_improvement: minImprovement = 0.005,
+    apply_transform: applyTransform = true,
+    top_clusters: topClusters = 12,
+    output_dir: outputDir = ".browser",
+    summary_only: summaryOnly = false,
   } = params;
 
-  const threshold = params.threshold ?? (mode === "design" ? 0.3 : 0.1);
+  checkSide(params.actual, "actual");
+  if (!isLiveSide(params.actual)) {
+    throw new Error("actual has to be a live page (url, session_id or tab_id): align_elements moves its elements, and an image can't move.");
+  }
+  if (params.actual.selector !== undefined) {
+    throw new Error(
+      "actual can't capture one element (selector): the elements move during the call, so the capture area has to stay put. " +
+        "Use a clip (start_x/start_y/end_x/end_y) or the window, and scope to limit which elements are aligned.",
+    );
+  }
+  const area = {
+    start_x: params.actual.start_x,
+    start_y: params.actual.start_y,
+    end_x: params.actual.end_x,
+    end_y: params.actual.end_y,
+    full_page: params.actual.full_page,
+  };
 
-  const refBuffer = await fs.readFile(referenceImage);
-  const refImg = PNG.sync.read(refBuffer);
-
-  const viewport = params.viewport ?? { width: refImg.width, height: refImg.height };
-
-  const session = await launchSession({
-    browser: browser as BrowserName,
-    viewport,
-    useBrowserStack,
-    ...pickBrowserStack(params),
-  });
-
+  const sides = await loadSides(params.actual, params.expected, { tool: "align_elements", output_dir: outputDir });
+  const [actual, expected] = sides;
+  const notes: string[] = sides.flatMap((s) => s.notes);
+  let result: ToolResult | undefined;
+  let finished = false;
   try {
-    await navigateTo(session.page, url, waitForNetworkIdle);
+    const page = actual.page!;
+    const origin = actual.origin!;
+    const W = Math.max(actual.png.width, expected.png.width);
+    const H = Math.max(actual.png.height, expected.png.height);
 
-    let actionStopMsg: string | undefined;
-    let assertionsMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt, assertions } = await runActions(session.page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
-      assertionsMsg = formatAssertions(assertions);
+    // Masks apply to the scoring images only, both sides' on both images.
+    const masks: MaskRegion[] = [
+      ...actual.masks,
+      ...expected.masks,
+      ...(params.ignore_regions ?? []).map((r) => ({ ...r, mode: r.mode ?? ("invisible" as const) })),
+    ];
+    const scoring = (img: PNG) => {
+      const c = copyPng(img);
+      if (masks.length > 0) applyMask(c, masks);
+      return c;
+    };
+    const baseline = diffImages(scoring(actual.png), scoring(expected.png), { ...params, clusters_top_n: topClusters });
+    // The shift search runs on opaque images of one size.
+    const liveForScore = padTo(scoring(actual.png), W, H);
+    const refForScore = padTo(scoring(expected.png), W, H);
+    flattenPair(refForScore, liveForScore, params.background);
+
+    // Image px to window px on actual's page, and back.
+    const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
+    const toWindow = { x: origin.x - scroll.x, y: origin.y - scroll.y };
+
+    let scopeRoot: Locator = page.locator("body").first();
+    if (scope !== undefined) {
+      const m = await firstMatch(page, scope);
+      if (!m) throw new Error(`scope ${scope} matches nothing on actual's page.`);
+      scopeRoot = m.locator;
     }
 
-    if (delay > 0) {
-      await session.page.waitForTimeout(delay);
-    }
-
-    const settle = await settlePageForCapture(session.page, { scrollThrough: false });
-    const settleWarning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
-    const initialBuffer = await session.page.screenshot({ type: "png" });
-    const initialImg = PNG.sync.read(initialBuffer);
-
-    if (initialImg.width !== refImg.width || initialImg.height !== refImg.height) {
-      const content: Array<{ type: string; text: string }> = [];
-      if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-      content.push({
-        type: "text",
-        text: [
-          `Image dimensions don't match.`,
-          `  Reference: ${refImg.width}x${refImg.height}`,
-          `  Screenshot: ${initialImg.width}x${initialImg.height}`,
-          `Adjust viewport to match the reference dimensions before aligning.`,
-        ].join("\n"),
-      });
-      return { content, isError: true };
-    }
-
-    // Mask regions are applied to the SCORING images only — we don't want
-    // ignored content to influence template-match scores. We do not touch
-    // initialBuffer (used for the saved "before" file) or the live page.
-    const liveForScore = PNG.sync.read(initialBuffer);
-    const refForScore = PNG.sync.read(refBuffer);
-    const transparencyLines = describeTransparency(
-      flattenPair(refForScore, liveForScore, params.background),
-      "the reference",
-      "the screenshot",
-    );
-
-    const maskRegions: MaskRegion[] = await collectMaskRegions(session.page, {
-      ignoreImages,
-      ignoreBackgrounds,
-      ignoreAllImages,
-      ignoreText,
-      ignoreElements,
-    });
-    if (ignoreRegions?.length) {
-      for (const r of ignoreRegions) {
-        maskRegions.push({
-          x: r.x,
-          y: r.y,
-          width: r.width,
-          height: r.height,
-          mode: r.mode ?? "invisible",
-          reason: r.reason,
-        });
-      }
-    }
-    if (maskRegions.length > 0) {
-      applyMask(liveForScore, maskRegions, 0, 0);
-      applyMask(refForScore, maskRegions, 0, 0);
-    }
-
-    const baselineDiff = new PNG({ width: refImg.width, height: refImg.height });
-    const baselineMismatched = pixelmatch(
-      refForScore.data,
-      liveForScore.data,
-      baselineDiff.data,
-      refImg.width,
-      refImg.height,
-      { threshold },
-    );
-    const totalPixels = refImg.width * refImg.height;
-    const baselinePct = (baselineMismatched / totalPixels) * 100;
-    const baselineClusters = findDiffClusters(baselineDiff, { topN: topClusters });
-
-    // Resolve candidates. Two paths:
-    //   - explicit selectors → tag each match with data-align-id
-    //   - cluster-driven     → for each diff cluster, pick the smallest
-    //                          well-fitting element inside `scope` and tag it
-    const candidates = await resolveCandidates(session.page, {
-      scope,
+    const candidates = await resolveCandidates(page, {
+      scopeRoot,
       selectors,
-      clusters: baselineClusters,
-      attr: DATA_ATTR,
+      clusters: baseline.clusters,
+      toWindow,
     });
 
     if (candidates.length === 0) {
-      const content: Array<{ type: string; text: string }> = [];
-      if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-      content.push({
-        type: "text",
-        text: [
-          `align_elements: no candidate elements found.`,
-          `  Baseline diff: ${baselinePct.toFixed(2)}% (${baselineMismatched} of ${totalPixels} pixels)`,
-          ...transparencyLines,
-          `  Clusters: ${baselineClusters.length}`,
-          selectors
-            ? `  Selectors yielded no matches in the live page.`
-            : `  No diff cluster intersected a meaningful element inside scope=${scope}.`,
-        ].join("\n"),
+      result = json({
+        candidates: 0,
+        baseline: diffResultFields(baseline),
+        reason: selectors
+          ? "The selectors matched nothing laid out on actual's page."
+          : `No diff area overlapped an element small enough to align${scope ? ` inside ${scope}` : ""}.`,
+        actual: actual.info,
+        expected: expected.info,
       });
-      return { content };
+      finished = true;
+      return withNotes(result, [...notes, ...(await finishSides(sides, true))]);
     }
 
-    // Per-element predict + refine. We do NOT trust bbox numerically —
-    // bbox only seeds the search center. The chosen delta is grounded in
-    // pixel SAD, so a wrong-by-a-few-px bbox still works as long as the
-    // real shift fits in the search radius.
+    // Per-element predict + refine. The bbox only seeds the search; the
+    // chosen delta comes from the pixels, so a bbox a few px off still works
+    // as long as the real shift fits in the search radius.
     const results: PerElementResult[] = [];
     for (const cand of candidates) {
-      const bbox: BBox = cand.bbox;
-      // Search radius: cluster-driven, but keep a sensible floor for
-      // anti-aliasing and a ceiling so we don't grind on far-away elements.
-      const predicted = clusterShiftRadius(baselineClusters, bbox, {
-        floor: refineRadius,
-        ceiling: maxRadius,
-        pad: 4,
-      });
-
-      // Auto-grow once if the first pass hit the search edge.
+      const bbox = cand.bbox;
+      const predicted = clusterShiftRadius(baseline.clusters, bbox, { floor: refineRadius, ceiling: maxRadius, pad: 4 });
       let shift = findBestShift(refForScore, liveForScore, bbox, { radius: predicted });
       if (shift.hitEdge && predicted < maxRadius) {
         const grown = Math.min(maxRadius, Math.max(predicted * 2, predicted + 8));
@@ -277,7 +198,6 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
       } else if (shift.baselineScore < 0.001) {
         classification = "no-clusters";
       } else if (shift.improvement < minImprovement) {
-        // Element diffs but no translation reduces it → content change.
         classification = "content-change";
       } else if (shift.ambiguous) {
         classification = "ambiguous";
@@ -286,17 +206,17 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
       }
 
       results.push({
-        alignId: cand.alignId,
-        selector: `[${DATA_ATTR}="${cand.alignId}"]`,
+        align_id: cand.alignId,
+        element: elementLabel(cand),
         tag: cand.tag,
         id: cand.id,
         classes: cand.classes,
-        nearestNamedAncestor: cand.nearestNamedAncestor,
+        ...(cand.nearestNamedAncestor ? { nearest_named_ancestor: cand.nearestNamedAncestor } : {}),
         bbox,
         delta: shift.delta,
-        predictedRadius: shift.searchRadius,
-        baselineDiff: shift.baselineScore,
-        alignedDiff: shift.alignedScore,
+        search_radius: shift.searchRadius,
+        baseline_score: shift.baselineScore,
+        aligned_score: shift.alignedScore,
         improvement: shift.improvement,
         classification,
         warnings,
@@ -304,172 +224,92 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
     }
 
     // Hierarchical commit: group elements with similar deltas, find a
-    // common ancestor for each multi-member group, and rewrite the per-
-    // element transforms so the parent absorbs the rigid shift.
+    // common ancestor for each multi-member group, and move the ancestor.
     const translatable = results.filter((r) => r.classification === "translation");
-    const groups = groupSimilarShifts(
-      translatable.map((r) => ({ value: r, delta: r.delta })),
-      uniformityTolerance,
-    );
-
-    const parentTransforms: Array<{ alignId: string; delta: { x: number; y: number } }> = [];
+    const groups = groupSimilarShifts(translatable.map((r) => ({ value: r, delta: r.delta })), uniformityTolerance);
+    const parentTransforms: Array<{ alignId: string; element: string; delta: { x: number; y: number } }> = [];
     let parentTagSeq = 0;
     for (const g of groups) {
       if (g.members.length < 2) continue;
-      const ancestor = await findCommonAncestor(
-        session.page,
-        g.members.map((m) => m.alignId),
-        scope,
-        DATA_ATTR,
-        `align-parent-${parentTagSeq++}`,
-      );
+      const ancestor = await findCommonAncestor(scopeRoot, g.members.map((m) => m.align_id), `align-parent-${parentTagSeq++}`);
       if (!ancestor) continue;
-      const ancestorSelector = `[${DATA_ATTR}="${ancestor.alignId}"]`;
-      parentTransforms.push({ alignId: ancestor.alignId, delta: g.delta });
+      parentTransforms.push({ alignId: ancestor.alignId, element: ancestor.label, delta: g.delta });
       for (const m of g.members) {
         m.classification = "rigid-with-parent";
-        m.parentCommittedAt = ancestorSelector;
-        // Per-element delta stays for diagnostic clarity; the actual
-        // transform is applied at the parent only.
+        m.committed_at = ancestor.label;
       }
     }
 
-    // Apply transforms.
-    let alignedBuffer: Buffer | undefined;
-    let alignedSettleWarning: string | undefined;
+    let aligned: ImageDiff | undefined;
+    const images: Record<string, string> = {
+      before: actual.info.capture as string,
+      diff_before: await saveFile(
+        path.join(outputDir, generateFilename({ prefix: "align-diff-before", extension: "png" })),
+        PNG.sync.write(baseline.diff),
+      ),
+    };
+    let transformsApplied = 0;
     if (applyTransform) {
       const elementTransforms = results
         .filter((r) => r.classification === "translation" && (r.delta.x !== 0 || r.delta.y !== 0))
-        .map((r) => ({ alignId: r.alignId, delta: r.delta }));
-
-      if (elementTransforms.length > 0 || parentTransforms.length > 0) {
-        await applyTransforms(session.page, [...parentTransforms, ...elementTransforms], DATA_ATTR);
-        // An element with a transition on transform animates the shift.
-        const alignedSettle = await settlePageForCapture(session.page, { scrollThrough: false });
-        if (!alignedSettle.settled) alignedSettleWarning = formatSettleWarning(alignedSettle, "The aligned page");
-        alignedBuffer = await session.page.screenshot({ type: "png" });
+        .map((r) => ({ alignId: r.align_id, delta: r.delta }));
+      const all = [...parentTransforms, ...elementTransforms];
+      if (all.length > 0) {
+        await applyTransforms(page, all);
+        transformsApplied = all.length;
+        // The same area again; an element with a transition on transform animates the shift, and captureArea waits for it.
+        const after = await captureArea(page, area);
+        if (after.settle_warning) notes.push(`actual after aligning: ${after.settle_warning}`);
+        images.after = await saveFile(path.join(outputDir, generateFilename({ prefix: "align-after", extension: "png" })), after.png);
+        aligned = diffImages(scoring(PNG.sync.read(after.png)), scoring(expected.png), params);
+        images.diff_after = await saveFile(
+          path.join(outputDir, generateFilename({ prefix: "align-diff-after", extension: "png" })),
+          PNG.sync.write(aligned.diff),
+        );
       }
     }
 
-    // Save artefacts.
-    const beforePath = await saveFile(
-      path.join(outputDir, generateFilename({ prefix: "align-before", browser, extension: "png" })),
-      initialBuffer,
+    // Take the data-align-id markers off the page; the transforms stay.
+    await stripAttribute(page);
+    if (transformsApplied > 0 && !actual.target?.one_shot) {
+      notes.push(`The ${transformsApplied} transforms stay on actual's page until it reloads.`);
+    }
+
+    const count = (c: AlignClassification) => results.filter((r) => r.classification === c).length;
+    const interesting = results.filter(
+      (r) =>
+        r.classification === "translation" ||
+        r.classification === "ambiguous" ||
+        (r.classification === "content-change" && r.baseline_score > 0.02),
     );
-    const baselineDiffPath = await saveFile(
-      path.join(outputDir, generateFilename({ prefix: "align-diff-before", browser, extension: "png" })),
-      PNG.sync.write(baselineDiff),
-    );
-
-    let afterPath: string | undefined;
-    let alignedDiffPath: string | undefined;
-    let alignedPct = baselinePct;
-    if (alignedBuffer) {
-      afterPath = await saveFile(
-        path.join(outputDir, generateFilename({ prefix: "align-after", browser, extension: "png" })),
-        alignedBuffer,
-      );
-      const alignedImg = PNG.sync.read(alignedBuffer);
-      const alignedDiff = new PNG({ width: refImg.width, height: refImg.height });
-      // refForScore's translucent pixels were composited over the
-      // pre-transform screenshot, so the aligned diff needs its own copy.
-      const refForAligned = PNG.sync.read(refBuffer);
-      flattenPair(refForAligned, alignedImg, params.background);
-      // Apply masks again to the post-transform live image so the final
-      // diff is comparable to the baseline pre-transform diff.
-      if (maskRegions.length > 0) {
-        applyMask(alignedImg, maskRegions, 0, 0);
-        applyMask(refForAligned, maskRegions, 0, 0);
-      }
-      const alignedMismatched = pixelmatch(
-        refForAligned.data,
-        alignedImg.data,
-        alignedDiff.data,
-        refImg.width,
-        refImg.height,
-        { threshold },
-      );
-      alignedPct = (alignedMismatched / totalPixels) * 100;
-      alignedDiffPath = await saveFile(
-        path.join(outputDir, generateFilename({ prefix: "align-diff-after", browser, extension: "png" })),
-        PNG.sync.write(alignedDiff),
-      );
-    }
-
-    // Strip the data-align-id attributes so the page is left clean.
-    await stripAttribute(session.page, DATA_ATTR);
-
-    // Format response.
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-    if (assertionsMsg) content.push({ type: "text", text: assertionsMsg });
-    if (settleWarning) content.push({ type: "text", text: settleWarning });
-    if (alignedSettleWarning) content.push({ type: "text", text: alignedSettleWarning });
-
-    const summaryLines: string[] = [
-      `align_elements result:`,
-      `  Scope: ${scope}${selectors ? ` (explicit selectors: ${selectors.length})` : ""}`,
-      `  Candidates: ${candidates.length}`,
-      `  Baseline diff: ${baselinePct.toFixed(2)}%${alignedBuffer ? ` → Aligned diff: ${alignedPct.toFixed(2)}% (Δ ${(baselinePct - alignedPct).toFixed(2)}pp)` : ""}`,
-      `  Translation: ${results.filter((r) => r.classification === "translation").length}`,
-      `  Rigid-with-parent: ${results.filter((r) => r.classification === "rigid-with-parent").length}`,
-      `  Content-change: ${results.filter((r) => r.classification === "content-change").length}`,
-      `  Ambiguous: ${results.filter((r) => r.classification === "ambiguous").length}`,
-      `  No-clusters: ${results.filter((r) => r.classification === "no-clusters").length}`,
-    ];
-
-    if (parentTransforms.length > 0) {
-      summaryLines.push(`  Parent commits: ${parentTransforms.length}`);
-    }
-    summaryLines.push(...transparencyLines);
-
-    summaryLines.push(`  Before: ${beforePath}`);
-    summaryLines.push(`  Baseline diff: ${baselineDiffPath}`);
-    if (afterPath) summaryLines.push(`  After: ${afterPath}`);
-    if (alignedDiffPath) summaryLines.push(`  Aligned diff: ${alignedDiffPath}`);
-
-    content.push({ type: "text", text: summaryLines.join("\n") });
-
-    if (!summaryOnly) {
-      // Per-element verbose block.
-      const lines: string[] = [];
-      lines.push("Per-element results:");
-      for (const r of results) {
-        const sel = elementSelectorLabel(r);
-        const dxdy = `dx=${r.delta.x} dy=${r.delta.y}`;
-        const scores = `base=${(r.baselineDiff * 100).toFixed(2)}% aligned=${(r.alignedDiff * 100).toFixed(2)}% Δ=${(r.improvement * 100).toFixed(2)}pp`;
-        const w = r.warnings.length > 0 ? ` (${r.warnings.join(",")})` : "";
-        const parent = r.parentCommittedAt ? ` ← committed at ${r.parentCommittedAt}` : "";
-        lines.push(`  [${r.classification}] ${sel}: ${dxdy} | ${scores} | r=${r.predictedRadius}${w}${parent}`);
-      }
-      if (parentTransforms.length > 0) {
-        lines.push(`Parent transforms applied:`);
-        for (const p of parentTransforms) {
-          lines.push(`  [${DATA_ATTR}="${p.alignId}"] translate(${p.delta.x}px, ${p.delta.y}px)`);
-        }
-      }
-      content.push({ type: "text", text: lines.join("\n") });
-    } else {
-      // Compact: only surface meaningful per-element rows.
-      const interesting = results.filter(
-        (r) =>
-          r.classification === "translation" ||
-          r.classification === "ambiguous" ||
-          (r.classification === "content-change" && r.baselineDiff > 0.02),
-      );
-      if (interesting.length > 0) {
-        const lines = interesting.slice(0, 8).map((r) => {
-          const sel = elementSelectorLabel(r);
-          return `  [${r.classification}] ${sel}: dx=${r.delta.x} dy=${r.delta.y} Δ=${(r.improvement * 100).toFixed(2)}pp${r.warnings.length > 0 ? ` (${r.warnings.join(",")})` : ""}`;
-        });
-        content.push({ type: "text", text: ["Top per-element:", ...lines].join("\n") });
-      }
-    }
-
-    return { content };
+    result = {
+      ...json({
+        ...(scope ? { scope } : {}),
+        candidates: candidates.length,
+        baseline: diffResultFields(baseline),
+        aligned: aligned ? diffResultFields(aligned) : null,
+        counts: {
+          translation: count("translation"),
+          rigid_with_parent: count("rigid-with-parent"),
+          content_change: count("content-change"),
+          size_mismatch: count("size-mismatch"),
+          ambiguous: count("ambiguous"),
+          no_clusters: count("no-clusters"),
+        },
+        ...(parentTransforms.length > 0
+          ? { parent_transforms: parentTransforms.map((p) => ({ element: p.element, delta: p.delta })) }
+          : {}),
+        elements: summaryOnly ? interesting.slice(0, 8) : results,
+        actual: actual.info,
+        expected: expected.info,
+        images,
+      }),
+      _summary: `Baseline ${diffSummaryLine(baseline)}${aligned ? ` Aligned ${diffSummaryLine(aligned)}` : ""}`,
+    };
   } finally {
-    await closeSession(session);
+    if (!finished) notes.push(...(await finishSides(sides, result !== undefined)));
   }
+  return withNotes(result!, notes);
 }
 
 interface CandidateRecord {
@@ -481,116 +321,76 @@ interface CandidateRecord {
   nearestNamedAncestor?: NamedAncestor;
 }
 
-interface ResolveOptions {
-  scope: string;
-  selectors?: string[];
-  clusters: ReturnType<typeof findDiffClusters>;
-  attr: string;
-}
-
 /**
  * Tag each candidate element with the data-align-id attribute and return
- * a flat list of records. Two paths:
- *   - explicit selectors: each match in the live page becomes a candidate
- *   - cluster-driven: per cluster, pick the smallest element inside scope
- *     whose bbox is at most 4× the cluster's area; ties broken by area
+ * its box in actual's image px. Two paths:
+ *   - explicit selectors: each match on the page becomes a candidate
+ *   - cluster-driven: per diff area, the smallest element inside scope
+ *     whose box is at most 4x the area's size
  */
 async function resolveCandidates(
   page: Page,
-  opts: ResolveOptions,
+  opts: {
+    scopeRoot: Locator;
+    selectors?: string[];
+    clusters: Array<{ x: number; y: number; width: number; height: number }>;
+    toWindow: { x: number; y: number };
+  },
 ): Promise<CandidateRecord[]> {
-  if (opts.selectors && opts.selectors.length > 0) {
-    return await page.evaluate(
-      (args: { sels: string[]; attr: string }) => {
-        function classListOf(el: Element): string[] {
-          return el instanceof HTMLElement || el instanceof SVGElement
-            ? Array.from(el.classList)
-            : [];
-        }
-        function nearestNamedAncestor(el: Element):
-          | { tag: string; id: string | null; classes: string[] }
-          | undefined {
-          if (el.id || classListOf(el).length > 0) return undefined;
-          let cur: Element | null = el.parentElement;
-          while (cur) {
-            const cls = classListOf(cur);
-            if (cur.id || cls.length > 0) {
-              return { tag: cur.tagName.toLowerCase(), id: cur.id || null, classes: cls };
-            }
-            cur = cur.parentElement;
-          }
-          return undefined;
-        }
+  const { toWindow } = opts;
+  const toImage = (b: BBox): BBox => ({ x: b.x - toWindow.x, y: b.y - toWindow.y, width: b.width, height: b.height });
 
-        const out: Array<{
-          alignId: string;
-          bbox: { x: number; y: number; width: number; height: number };
-          tag: string;
-          id: string | null;
-          classes: string[];
-          nearestNamedAncestor?: { tag: string; id: string | null; classes: string[] };
-        }> = [];
-        let seq = 0;
-        for (const sel of args.sels) {
-          let matches: Element[] = [];
-          try {
-            matches = Array.from(document.querySelectorAll(sel));
-          } catch {
-            continue;
-          }
-          for (const el of matches) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0) continue;
-            const alignId = `align-${seq++}`;
-            (el as HTMLElement).setAttribute(args.attr, alignId);
-            out.push({
-              alignId,
+  if (opts.selectors && opts.selectors.length > 0) {
+    const out: CandidateRecord[] = [];
+    let seq = 0;
+    for (const sel of opts.selectors) {
+      for (const el of await resolveLocator(page, sel).all()) {
+        const alignId = `align-${seq}`;
+        const rec = await el
+          .evaluate((node, args) => {
+            const classListOf = (e: Element) => (e instanceof HTMLElement || e instanceof SVGElement ? Array.from(e.classList) : []);
+            const rect = node.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return null;
+            node.setAttribute(args.attr, args.alignId);
+            let named: { tag: string; id: string | null; classes: string[] } | undefined;
+            if (!node.id && classListOf(node).length === 0) {
+              for (let cur = node.parentElement; cur; cur = cur.parentElement) {
+                if (cur.id || classListOf(cur).length > 0) {
+                  named = { tag: cur.tagName.toLowerCase(), id: cur.id || null, classes: classListOf(cur) };
+                  break;
+                }
+              }
+            }
+            return {
               bbox: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-              tag: el.tagName.toLowerCase(),
-              id: el.id || null,
-              classes: classListOf(el),
-              nearestNamedAncestor: nearestNamedAncestor(el),
-            });
-          }
-        }
-        return out;
-      },
-      { sels: opts.selectors, attr: opts.attr },
-    );
+              tag: node.tagName.toLowerCase(),
+              id: node.id || null,
+              classes: classListOf(node),
+              nearestNamedAncestor: named,
+            };
+          }, { attr: DATA_ATTR, alignId })
+          .catch(() => null);
+        if (!rec) continue;
+        seq++;
+        out.push({ alignId, ...rec, bbox: toImage(rec.bbox) });
+      }
+    }
+    return out;
   }
 
-  // Cluster-driven: pass cluster bboxes into the page; pick the smallest
-  // element rooted inside `scope` whose bbox both intersects the cluster
-  // and isn't a wrapper (area ≤ 4× cluster area).
-  const clusterBoxes = opts.clusters.map((c) => ({
-    x: c.x,
-    y: c.y,
-    width: c.width,
-    height: c.height,
-  }));
-  if (clusterBoxes.length === 0) return [];
+  const boxes = opts.clusters.map((c) => ({ x: c.x + toWindow.x, y: c.y + toWindow.y, width: c.width, height: c.height }));
+  if (boxes.length === 0) return [];
 
-  return await page.evaluate(
-    (args: { boxes: Array<{ x: number; y: number; width: number; height: number }>; scope: string; attr: string; wrapperRatio: number }) => {
-      const root = document.querySelector(args.scope);
-      if (!root) return [];
-
+  const found = await opts.scopeRoot.evaluate(
+    (root, args) => {
       function classListOf(el: Element): string[] {
-        return el instanceof HTMLElement || el instanceof SVGElement
-          ? Array.from(el.classList)
-          : [];
+        return el instanceof HTMLElement || el instanceof SVGElement ? Array.from(el.classList) : [];
       }
-      function nearestNamedAncestor(el: Element):
-        | { tag: string; id: string | null; classes: string[] }
-        | undefined {
+      function nearestNamedAncestor(el: Element): { tag: string; id: string | null; classes: string[] } | undefined {
         if (el.id || classListOf(el).length > 0) return undefined;
-        let cur: Element | null = el.parentElement;
-        while (cur) {
+        for (let cur = el.parentElement; cur; cur = cur.parentElement) {
           const cls = classListOf(cur);
-          if (cur.id || cls.length > 0) {
-            return { tag: cur.tagName.toLowerCase(), id: cur.id || null, classes: cls };
-          }
-          cur = cur.parentElement;
+          if (cur.id || cls.length > 0) return { tag: cur.tagName.toLowerCase(), id: cur.id || null, classes: cls };
         }
         return undefined;
       }
@@ -612,34 +412,28 @@ async function resolveCandidates(
         const cap = clusterArea * args.wrapperRatio;
         let best: Element | null = null;
         let bestArea = Infinity;
-
         for (const el of all) {
           if (taken.has(el)) continue;
           const r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
           const area = r.width * r.height;
           if (area > cap) continue;
-
           const ix = Math.max(cb.x, r.left);
           const iy = Math.max(cb.y, r.top);
           const ix2 = Math.min(cb.x + cb.width, r.left + r.width);
           const iy2 = Math.min(cb.y + cb.height, r.top + r.height);
           if (ix2 <= ix || iy2 <= iy) continue;
-
-          const intersection = (ix2 - ix) * (iy2 - iy);
-          if (intersection < clusterArea * 0.2) continue;
-
+          if ((ix2 - ix) * (iy2 - iy) < clusterArea * 0.2) continue;
           if (area < bestArea) {
             best = el;
             bestArea = area;
           }
         }
-
         if (!best) continue;
         taken.add(best);
         const r = best.getBoundingClientRect();
         const alignId = `align-${seq++}`;
-        (best as HTMLElement).setAttribute(args.attr, alignId);
+        best.setAttribute(args.attr, alignId);
         out.push({
           alignId,
           bbox: { x: r.x, y: r.y, width: r.width, height: r.height },
@@ -649,106 +443,72 @@ async function resolveCandidates(
           nearestNamedAncestor: nearestNamedAncestor(best),
         });
       }
-
       return out;
     },
-    { boxes: clusterBoxes, scope: opts.scope, attr: opts.attr, wrapperRatio: 4 },
+    { boxes, attr: DATA_ATTR, wrapperRatio: 4 },
   );
+  return found.map((c) => ({ ...c, bbox: toImage(c.bbox) }));
 }
 
 /**
- * Find the lowest common ancestor of N tagged elements, tag it, and return
- * its alignId + bbox. The ancestor must be inside `scope`. Returns null if
- * the LCA escapes scope or doesn't exist.
+ * Find the lowest common ancestor of the tagged elements inside the scope,
+ * tag it, and return its alignId and a label. null when it would be the
+ * document root, or escapes the scope.
  */
 async function findCommonAncestor(
-  page: Page,
+  scopeRoot: Locator,
   alignIds: string[],
-  scope: string,
-  attr: string,
   newAlignId: string,
-): Promise<{ alignId: string } | null> {
-  return await page.evaluate(
-    (args: { ids: string[]; scope: string; attr: string; newId: string }) => {
-      const root = document.querySelector(args.scope);
-      if (!root) return null;
-
+): Promise<{ alignId: string; label: string } | null> {
+  return scopeRoot.evaluate(
+    (root, args) => {
       const els = args.ids.map((id) => document.querySelector(`[${args.attr}="${id}"]`));
-      if (els.some((e) => !e)) return null;
-      if (els.length < 2) return null;
-
-      function ancestors(el: Element): Element[] {
+      if (els.some((e) => !e) || els.length < 2) return null;
+      const ancestors = (el: Element) => {
         const chain: Element[] = [];
-        let cur: Element | null = el;
-        while (cur) {
-          chain.push(cur);
-          cur = cur.parentElement;
-        }
+        for (let cur: Element | null = el; cur; cur = cur.parentElement) chain.push(cur);
         return chain;
-      }
-
+      };
       const chains = els.map((e) => ancestors(e!));
-      const first = chains[0];
-      let lca: Element | null = null;
-      for (const node of first) {
-        if (chains.every((c) => c.includes(node))) {
-          lca = node;
-          break;
-        }
-      }
+      const lca = chains[0].find((node) => chains.every((c) => c.includes(node))) ?? null;
       if (!lca) return null;
       if (!root.contains(lca) && lca !== root) return null;
-      // Don't commit at the document root — it would also pull elements
-      // outside our candidate set.
+      // Moving the document root would also pull elements outside the candidates.
       if (lca === document.documentElement || lca === document.body) return null;
-
-      (lca as HTMLElement).setAttribute(args.attr, args.newId);
-      return { alignId: args.newId };
+      lca.setAttribute(args.attr, args.newId);
+      const cls = lca instanceof HTMLElement || lca instanceof SVGElement ? Array.from(lca.classList).slice(0, 2) : [];
+      return { alignId: args.newId, label: `${lca.tagName.toLowerCase()}${lca.id ? `#${lca.id}` : ""}${cls.length ? "." + cls.join(".") : ""}` };
     },
-    { ids: alignIds, scope, attr, newId: newAlignId },
+    { ids: alignIds, attr: DATA_ATTR, newId: newAlignId },
   );
 }
 
-async function applyTransforms(
-  page: Page,
-  transforms: Array<{ alignId: string; delta: { x: number; y: number } }>,
-  attr: string,
-): Promise<void> {
+async function applyTransforms(page: Page, transforms: Array<{ alignId: string; delta: { x: number; y: number } }>): Promise<void> {
   await page.evaluate(
     (args: { transforms: Array<{ alignId: string; delta: { x: number; y: number } }>; attr: string }) => {
       for (const t of args.transforms) {
         const el = document.querySelector(`[${args.attr}="${t.alignId}"]`);
         if (!el) continue;
         const styled = el as HTMLElement | SVGElement;
-        // Compose with any existing inline transform so we don't blow away
-        // page-author transforms (rare but possible). We append our shift.
+        // Add the shift to any inline transform the page set.
         const prior = styled.style.transform || "";
         styled.style.transform = `${prior} translate(${t.delta.x}px, ${t.delta.y}px)`.trim();
       }
     },
-    { transforms, attr },
+    { transforms, attr: DATA_ATTR },
   );
 }
 
-async function stripAttribute(page: Page, attr: string): Promise<void> {
+async function stripAttribute(page: Page): Promise<void> {
   await page.evaluate((a: string) => {
     document.querySelectorAll(`[${a}]`).forEach((el) => el.removeAttribute(a));
-  }, attr);
+  }, DATA_ATTR);
 }
 
-function elementSelectorLabel(r: PerElementResult): string {
-  const self = formatNamed({ tag: r.tag, id: r.id, classes: r.classes });
-  // Bare tag (no id, no classes) is unhelpful — disambiguate with the
-  // nearest named ancestor when available, mirroring the convention in
-  // diff-clusters.formatElementSelector.
-  if (!r.id && r.classes.length === 0 && r.nearestNamedAncestor) {
-    return `${formatNamed(r.nearestNamedAncestor)} > ${r.tag}`;
-  }
-  return self || r.alignId;
-}
-
-function formatNamed(n: { tag: string; id: string | null; classes: string[] }): string {
-  const idPart = n.id ? `#${n.id}` : "";
-  const classPart = n.classes.length > 0 ? "." + n.classes.slice(0, 2).join(".") : "";
-  return `${n.tag}${idPart}${classPart}`;
+function elementLabel(r: CandidateRecord): string {
+  const named = (n: { tag: string; id: string | null; classes: string[] }) =>
+    `${n.tag}${n.id ? `#${n.id}` : ""}${n.classes.length > 0 ? "." + n.classes.slice(0, 2).join(".") : ""}`;
+  // A bare tag says little; name it by its nearest named ancestor.
+  if (!r.id && r.classes.length === 0 && r.nearestNamedAncestor) return `${named(r.nearestNamedAncestor)} > ${r.tag}`;
+  return named(r) || r.alignId;
 }

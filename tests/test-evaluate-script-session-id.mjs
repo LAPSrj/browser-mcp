@@ -114,12 +114,13 @@ console.log("\n=== Test 3: ephemeral with url → unchanged behavior ===");
 // ===========================================================================
 console.log("\n=== Test 4: no session_id, no url → tool-level error ===");
 {
-  const res = await evaluateScriptTool({
-    script: "return 1",
-  });
-  check(res.isError === true, "isError true when neither session_id nor url");
-  const txt = parseText(res);
-  check(/url is required/i.test(txt), "error message names url", txt);
+  let txt = "";
+  try {
+    await evaluateScriptTool({ script: "return 1" });
+  } catch (e) {
+    txt = e.message;
+  }
+  check(/pass url/i.test(txt), "error message names url", txt);
 }
 
 // ===========================================================================
@@ -156,7 +157,7 @@ console.log("\n=== Test 6: undefined / non-JSON results still produce string tex
 {
   for (const script of ["document.title", "return undefined", "return () => 1"]) {
     const res = await evaluateScriptTool({ url: URL_A, script });
-    const text = res.content[res.content.length - 1]?.text;
+    const text = res.content[0]?.text;
     check(typeof text === "string" && text.length > 0, `string text for ${JSON.stringify(script)}`, String(text));
   }
   const res = await evaluateScriptTool({ url: URL_A, script: "document.title" });

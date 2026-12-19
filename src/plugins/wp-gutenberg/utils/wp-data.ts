@@ -3,14 +3,15 @@ import { assertCanWrite, findWpSiteForUrl } from "../../wp/sites.js";
 
 // Types returned by wp.data queries, kept minimal for serialization
 
+/** A block as tools return it. attributes keep WordPress's own names. */
 export interface BlockInfo {
-  clientId: string;
+  client_id: string;
   name: string;
   attributes: Record<string, unknown>;
-  isValid: boolean;
-  innerBlockCount: number;
+  is_valid: boolean;
+  inner_block_count: number;
   /** Only present when getBlocks() is called with includeInner: true. */
-  innerBlocks?: BlockInfo[];
+  inner_blocks?: BlockInfo[];
 }
 
 export interface PostInfo {
@@ -26,7 +27,7 @@ export interface PostInfo {
  * @param index        Position to insert at (default: append to end of parent)
  * @param rootClientId Parent block's clientId for nested insertion (default: top level)
  * @param innerBlocks  Children to seed under this block (recursive). Each node:
- *                     { name, attributes?, innerBlocks? }.
+ *                     { name, attributes?, inner_blocks? }.
  */
 export async function insertBlock(
   page: Page,
@@ -43,7 +44,7 @@ export async function insertBlock(
         wp.blocks.createBlock(
           node.name,
           node.attributes || {},
-          Array.isArray(node.innerBlocks) ? node.innerBlocks.map(buildTree) : [],
+          Array.isArray(node.inner_blocks) ? node.inner_blocks.map(buildTree) : [],
         );
       const children = Array.isArray(inner) ? inner.map(buildTree) : [];
       const block = wp.blocks.createBlock(name, attrs || {}, children);
@@ -65,14 +66,14 @@ export async function getBlocks(
   return page.evaluate((recurse: boolean) => {
     const serialize = (b: any): any => {
       const out: any = {
-        clientId: b.clientId,
+        client_id: b.clientId,
         name: b.name,
         attributes: b.attributes,
-        isValid: b.isValid,
-        innerBlockCount: b.innerBlocks ? b.innerBlocks.length : 0,
+        is_valid: b.isValid,
+        inner_block_count: b.innerBlocks ? b.innerBlocks.length : 0,
       };
       if (recurse && b.innerBlocks && b.innerBlocks.length > 0) {
-        out.innerBlocks = b.innerBlocks.map(serialize);
+        out.inner_blocks = b.innerBlocks.map(serialize);
       }
       return out;
     };
@@ -471,11 +472,11 @@ export async function getBlockInfoById(
     const b = wp.data.select("core/block-editor").getBlock(cid);
     if (!b) return null;
     return {
-      clientId: b.clientId,
+      client_id: b.clientId,
       name: b.name,
       attributes: b.attributes,
-      isValid: b.isValid,
-      innerBlockCount: b.innerBlocks ? b.innerBlocks.length : 0,
+      is_valid: b.isValid,
+      inner_block_count: b.innerBlocks ? b.innerBlocks.length : 0,
     };
   }, clientId);
 }

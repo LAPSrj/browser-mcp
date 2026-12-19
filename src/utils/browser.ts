@@ -179,24 +179,23 @@ export function visibleChromiumReady(page: Page): Promise<void> {
  * Per-tool-invocation context. Tracks the BrowserServers spawned by this
  * invocation so that a tool timeout can forcibly kill them, which unblocks
  * any playwright await still suspended inside the tool handler and lets its
- * finally blocks run closeSession (releasing the semaphore slot).
+ * finally blocks close the one-shot session (releasing the semaphore slot).
  */
 export interface ToolContext {
   activeServers: Set<BrowserServer>;
   aborted: boolean;
   /**
    * Session hooks resolved from the tool call's `use` param (via
-   * `resolveModes`). Applied on top of any hooks explicitly passed to
-   * `launchSession({ sessionHooks })`. Lets core tools opt into plugin
+   * `resolveModes`). sessionManager.open() runs them before any hooks the
+   * tool passes itself (session_hooks). Lets core tools opt into plugin
    * capabilities (e.g. WP auth) without changing their own signatures.
    */
   sessionHooks: SessionHook[];
   /**
    * Set true once a code path has actually RUN the resolved sessionHooks
-   * (launchSession). The server wrapper uses this to fail-loud: if `use:`
-   * resolved hooks but nothing consumed them — e.g. a mode passed to a
-   * persistent / attach_cdp session, which doesn't apply session hooks — it
-   * appends a warning instead of silently no-op'ing a recognized param.
+   * (sessionManager.open). The server wrapper uses this to fail loud: if
+   * `use:` resolved hooks but the call opened no browser, it appends a
+   * warning instead of silently ignoring a recognized param.
    */
   hooksConsumed: boolean;
   /**
@@ -359,63 +358,82 @@ export async function warmUpFirstFrame(page: Page, browserName: BrowserName): Pr
   }
 }
 
-export interface LaunchOptions {
-  browser: BrowserName;
-  viewport?: { width: number; height: number };
-  useBrowserStack?: boolean;
-  /** BrowserStack desktop OS to target (e.g. "Windows", "OS X"). Only used when useBrowserStack is true and no device. Defaults to Windows. */
-  browserStackOs?: string;
-  /** BrowserStack OS/device version (e.g. "11", "Sequoia", or iOS "17"). Only used when useBrowserStack is true. */
-  browserStackOsVersion?: string;
-  /** Real BrowserStack device name (e.g. "iPhone 15 Pro Max"). When set, runs on a real device (real iOS Safari). */
-  browserStackDevice?: string;
-  /** Route the BrowserStack session through a Local tunnel to reach localhost/private URLs served from this machine. */
-  browserStackLocal?: boolean;
-  /** Log file for the Local tunnel. Default <output dir>/browserstack-local.log. */
-  browserStackLocalLog?: string;
-  /** Emulate a touchscreen (Playwright hasTouch): coarse-pointer and hover:none media queries match. Ignored on a real BrowserStack device, which is already touch. */
+/**
+ * The BrowserStack targeting fields a call receives (from
+ * `browserStackFields` in its schema), plus has_touch, which shares that
+ * fragment.
+ */
+export interface BrowserStackTarget {
+  browser_stack_os?: string;
+  browser_stack_os_version?: string;
+  browser_stack_device?: string;
+  browser_stack_local?: boolean;
+  browser_stack_local_log?: string;
   has_touch?: boolean;
-  /** Playwright storageState to inject auth cookies/localStorage into the context. */
-  storageState?: object;
-  /** Session hooks to run after context creation (e.g. plugin auth). */
-  sessionHooks?: SessionHook[];
-  /** Name of the tool launching this session (passed to session hooks). */
-  toolName?: string;
-  /** JavaScript run in every page and frame before the page's own scripts. */
-  init_script?: string;
+}
+
+/** The fields of BrowserStackTarget that are set, for passing on to open(). */
+export function pickBrowserStack(p: BrowserStackTarget): BrowserStackTarget {
+  const out: BrowserStackTarget = {};
+  for (const k of [
+    "browser_stack_os",
+    "browser_stack_os_version",
+    "browser_stack_device",
+    "browser_stack_local",
+    "browser_stack_local_log",
+    "has_touch",
+  ] as const) {
+    if (p[k] !== undefined) (out as Record<string, unknown>)[k] = p[k];
+  }
+  return out;
 }
 
 /**
- * The per-call BrowserStack targeting fields a tool receives (from
- * `browserStackFields` in its schema), plus has_touch, which shares that
- * fragment. Tool param interfaces can mix this in, and `pickBrowserStack`
- * forwards them into `launchSession` in one shot.
+ * Wait for one of the BROWSER_MCP_MAX_BROWSERS slots for browsers that one
+ * call opens and closes. Throws when the call timed out while it waited.
  */
-export interface BrowserStackTarget {
-  browserStackOs?: string;
-  browserStackOsVersion?: string;
-  browserStackDevice?: string;
-  browserStackLocal?: boolean;
-  browserStackLocalLog?: string;
-  has_touch?: boolean;
+export async function acquireBrowserSlot(): Promise<void> {
+  await semaphore.acquire();
+  if (toolContextStorage.getStore()?.aborted) {
+    semaphore.release();
+    throw new Error("Tool aborted before launch");
+  }
 }
 
-export function pickBrowserStack(p: BrowserStackTarget): BrowserStackTarget {
-  return {
-    browserStackOs: p.browserStackOs,
-    browserStackOsVersion: p.browserStackOsVersion,
-    browserStackDevice: p.browserStackDevice,
-    browserStackLocal: p.browserStackLocal,
-    browserStackLocalLog: p.browserStackLocalLog,
-    has_touch: p.has_touch,
-  };
+export function releaseBrowserSlot(): void {
+  semaphore.release();
 }
 
-export interface BrowserSession {
-  server?: BrowserServer;
-  browser: Browser;
-  context: BrowserContext;
-  page: Page;
+/**
+ * Launch a local browser (or connect to BrowserStack), retrying a failed
+ * launch. A launched server is registered with the call's tool context, so a
+ * tool timeout kills it.
+ */
+export async function launchBrowser(
+  browserName: BrowserName,
+  opts: {
+    headless?: boolean;
+    useBrowserStack?: boolean;
+    browserStack?: { os?: string; osVersion?: string; device?: string; local?: boolean; localLog?: string };
+  } = {},
+): Promise<{ server?: BrowserServer; browser: Browser }> {
+  const r = await launchBrowserWithRetry(browserName, !!opts.useBrowserStack, opts.browserStack, opts.headless ?? true);
+  const ctx = toolContextStorage.getStore();
+  if (r.server && ctx) {
+    ctx.activeServers.add(r.server);
+    if (ctx.aborted) {
+      ctx.activeServers.delete(r.server);
+      await closeBrowserGracefully(r.browser);
+      await closeServerBounded(r.server);
+      throw new Error("Tool aborted during launch");
+    }
+  }
+  return r;
+}
+
+/** Stop tracking a server in the call's tool context, before closing it normally. */
+export function untrackServer(server: BrowserServer | undefined): void {
+  if (server) toolContextStorage.getStore()?.activeServers.delete(server);
 }
 
 export function getBrowserType(name: BrowserName): BrowserType {
@@ -434,6 +452,7 @@ async function launchBrowserWithRetry(
   browserName: BrowserName,
   useBrowserStack: boolean,
   browserStack?: { os?: string; osVersion?: string; device?: string; local?: boolean; localLog?: string },
+  headless = true,
 ): Promise<LaunchResult> {
   let lastError: Error | undefined;
 
@@ -458,9 +477,9 @@ async function launchBrowserWithRetry(
       const bt = getBrowserType(browserName);
       const gpu = gpuLaunchOverrides(browserName);
       server = await bt.launchServer({
-        headless: true,
+        headless,
         timeout: LAUNCH_TIMEOUT,
-        args: [...gpu.args, ...visibleLanguageArgs(browserName, true)],
+        args: [...gpu.args, ...visibleLanguageArgs(browserName, headless)],
         env: gpu.env,
         firefoxUserPrefs: gpu.firefoxUserPrefs,
       });
@@ -484,121 +503,10 @@ async function launchBrowserWithRetry(
   throw lastError!;
 }
 
-export async function launchSession(options: LaunchOptions): Promise<BrowserSession> {
-  if (options.init_script !== undefined) checkInitScript(options.init_script);
-  await semaphore.acquire();
-
-  // If the tool was already aborted while we were queued on the semaphore,
-  // release the slot and bail out immediately rather than launching a browser
-  // that will never be closed.
-  const ctx = toolContextStorage.getStore();
-  if (ctx?.aborted) {
-    semaphore.release();
-    throw new Error("Tool aborted before launch");
-  }
-
-  let server: BrowserServer | undefined;
-  let browser: Browser | undefined;
-
-  try {
-    const {
-      browser: browserName,
-      viewport,
-      useBrowserStack = false,
-      browserStackOs,
-      browserStackOsVersion,
-      browserStackDevice,
-      browserStackLocal,
-      browserStackLocalLog,
-      has_touch,
-      storageState,
-      sessionHooks,
-      toolName = "",
-    } = options;
-
-    const launchResult = await launchBrowserWithRetry(browserName, useBrowserStack, {
-      os: browserStackOs,
-      osVersion: browserStackOsVersion,
-      device: browserStackDevice,
-      local: browserStackLocal,
-      localLog: browserStackLocalLog,
-    });
-    server = launchResult.server;
-    browser = launchResult.browser;
-
-    // Register the server with the invocation context so a timeout can kill it.
-    // Do this as soon as we have a server reference, before any later await can
-    // hang, so the abort handler can always reach it.
-    if (server && ctx) {
-      ctx.activeServers.add(server);
-      // If abort fired between semaphore acquire and now, let the catch clean up.
-      if (ctx.aborted) {
-        throw new Error("Tool aborted during launch");
-      }
-    }
-
-    const contextOptions: Record<string, unknown> = {};
-    if (viewport) {
-      contextOptions.viewport = viewport;
-    }
-    if (storageState) {
-      contextOptions.storageState = storageState;
-    }
-    if (has_touch && !browserStackDevice) {
-      contextOptions.hasTouch = true;
-    }
-    if (!useBrowserStack) {
-      const ua = realisticUserAgent(browserName, browser);
-      if (ua) contextOptions.userAgent = ua;
-    }
-
-    const context = await browser.newContext(contextOptions);
-    if (!useBrowserStack) await blockFileUrlsOutsideRoot(context, browserName);
-    if (options.init_script !== undefined) await context.addInitScript(options.init_script);
-    // Real BrowserStack devices boot slowly — the first navigation can take
-    // far longer than a local browser, so give the context a generous default.
-    context.setDefaultTimeout(browserStackDevice ? 120000 : 30000);
-    const page = await context.newPage();
-    if (!useBrowserStack) {
-      await matchVisibleChromium(context, page, { browserName, headless: true, userAgent: contextOptions.userAgent as string | undefined });
-      await warmUpFirstFrame(page, browserName);
-    }
-
-    // Run plugin session hooks (e.g. auth) after context is ready.
-    // Hooks from the tool context (resolved from the caller's `use` param)
-    // run first, followed by any explicit sessionHooks. Order lets an
-    // explicit hook override context-provided state if they ever conflict.
-    const ctxHooks = ctx?.sessionHooks ?? [];
-    const allHooks = [...ctxHooks, ...(sessionHooks ?? [])];
-    for (const hook of allHooks) {
-      await hook(context, page, toolName, ctx?.targetUrl);
-    }
-    // Mark the caller's `use:`-resolved hooks as actually applied, so the
-    // server wrapper doesn't warn that they were silently dropped.
-    if (ctx && ctxHooks.length > 0) ctx.hooksConsumed = true;
-
-    return { server, browser, context, page };
-  } catch (error) {
-    // Clean up any resources that were created before the failure.
-    // Browser launch may have succeeded before context/page/hooks failed.
-    if (server && ctx) {
-      ctx.activeServers.delete(server);
-    }
-    if (browser) {
-      await closeBrowserGracefully(browser);
-    }
-    if (server) {
-      await closeServerBounded(server);
-    }
-    semaphore.release();
-    throw error;
-  }
-}
-
 const CLOSE_TIMEOUT = 5000;
 const SERVER_CLOSE_TIMEOUT = 5000;
 
-function closeBrowserGracefully(browser: Browser): Promise<boolean> {
+export function closeBrowserGracefully(browser: Browser): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => {
       resolve(false);
@@ -621,7 +529,7 @@ function closeBrowserGracefully(browser: Browser): Promise<boolean> {
  * settle within SERVER_CLOSE_TIMEOUT, fall through to server.kill() so the
  * subprocess can't outlive the session.
  */
-async function closeServerBounded(server: BrowserServer): Promise<void> {
+export async function closeServerBounded(server: BrowserServer): Promise<void> {
   const closed = await new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => resolve(false), SERVER_CLOSE_TIMEOUT);
     server.close()
@@ -632,24 +540,4 @@ async function closeServerBounded(server: BrowserServer): Promise<void> {
   if (!closed) {
     await killServerSafely(server);
   }
-}
-
-export async function closeSession(session: BrowserSession): Promise<void> {
-  // Remove from the invocation context first so the abort handler doesn't
-  // race with us on kill(). Safe to no-op if the context is gone.
-  const ctx = toolContextStorage.getStore();
-  if (ctx && session.server) {
-    ctx.activeServers.delete(session.server);
-  }
-
-  await closeBrowserGracefully(session.browser);
-
-  // browser.close() disconnects the websocket but does not stop the server
-  // process. We always need to terminate the BrowserServer so it does not
-  // outlive the session and leak subprocesses.
-  if (session.server) {
-    await closeServerBounded(session.server);
-  }
-
-  semaphore.release();
 }

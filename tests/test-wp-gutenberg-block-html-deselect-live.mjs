@@ -79,19 +79,11 @@ function check(cond, label, detail) {
 }
 
 // The same core utils src/index.ts gives plugins.
-const { launchSession, closeSession } = await load("utils/browser.js");
 const { navigateTo } = await load("utils/navigate.js");
 const { runActions } = await load("utils/actions.js");
 const { saveFile, generateFilename } = await load("utils/file.js");
 const { createPreviewBuffer } = await load("utils/resize.js");
 const coreUtils = {
-  launchSession,
-  closeSession,
-  getSessionPage: (session_id, tab_id) => {
-    const page = sessionManager.getPage(session_id, tab_id);
-    sessionManager.touch(session_id);
-    return page;
-  },
   listSessions: () => sessionManager.list(),
   navigateTo,
   runActions,
@@ -121,8 +113,9 @@ const gbEval = async (postId, script) => {
 const insert = async (args) => {
   const r = await call("wp-gutenberg_insert_block", { session_id: sid, post_id: scratchId, screenshot: false, ...args });
   const text = r.content[0]?.text ?? "";
-  check(!r.isError && /Valid: true/.test(text), `insert_block ${args.block_name} succeeded`, text.slice(0, 300));
-  return text.match(/Client ID: (\S+)/)?.[1] ?? null;
+  const block = r.isError ? null : JSON.parse(text).block;
+  check(block?.is_valid === true, `insert_block ${args.block_name} succeeded`, text.slice(0, 300));
+  return block?.client_id ?? null;
 };
 
 try {

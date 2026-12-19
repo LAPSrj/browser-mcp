@@ -1,162 +1,61 @@
-import type { Page } from "playwright";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
-import { sessionManager } from "../../../core/sessions.js";
+import { withTarget, type TargetParams } from "../../../utils/target.js";
+import { json, err } from "../../../utils/result.js";
+import { firstMatch, matchFields } from "./first-match.js";
 
-export interface DomSnapshotParams extends BrowserStackTarget {
-  url?: string;
-  session_id?: string;
-  tab_id?: string;
+export interface DomSnapshotParams extends TargetParams {
   selector?: string;
-  maxDepth?: number;
-  actions?: AnyAction[];
-  useBrowserStack?: boolean;
-  summaryOnly?: boolean;
+  max_depth?: number;
+  summary_only?: boolean;
   profile?: "walker";
 }
 
-const WALKER_PROFILE_DOM_SNAPSHOT: Partial<DomSnapshotParams> = {
-  summaryOnly: true,
-};
-
-interface DomNode {
-  tag: string;
-  id?: string;
-  classes?: string[];
-  text?: string;
-  children?: DomNode[];
-}
-
 export async function domSnapshotTool(rawParams: DomSnapshotParams) {
-  const params = rawParams.profile === "walker"
-    ? { ...WALKER_PROFILE_DOM_SNAPSHOT, ...rawParams }
-    : rawParams;
-  const {
-    url,
-    session_id,
-    tab_id,
-    selector = "body",
-    maxDepth = 5,
-    actions = [],
-    useBrowserStack = false,
-    summaryOnly = false,
-  } = params;
+  const params: DomSnapshotParams = rawParams.profile === "walker" ? { summary_only: true, ...rawParams } : rawParams;
+  const { selector = "body", max_depth = 5, summary_only = false } = params;
 
-  if (!session_id && !url) {
-    return {
-      content: [{ type: "text" as const, text: "url is required when session_id is not provided" }],
-      isError: true,
-    };
-  }
-
-  let page: Page;
-  let cleanup: (() => Promise<void>) | null = null;
-
-  if (session_id) {
-    sessionManager.touch(session_id);
-    page = sessionManager.getPage(session_id, tab_id);
-  } else {
-    const session = await launchSession({
-      browser: "chromium" as BrowserName,
-      viewport: { width: 1280, height: 720 },
-      useBrowserStack,
-      ...pickBrowserStack(params),
-    });
-    page = session.page;
-    cleanup = () => closeSession(session);
-  }
-
-  try {
-    if (url) await navigateTo(page, url);
-
-    let actionStopMsg: string | undefined;
-    let assertionsMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt, assertions } = await runActions(page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
-      assertionsMsg = formatAssertions(assertions);
-    }
-
-    const tree = await page.evaluate(
-      ({ sel, depth }) => {
-        function walk(el: Element, currentDepth: number): unknown {
-          const node: Record<string, unknown> = {
-            tag: el.tagName.toLowerCase(),
-          };
-
-          if (el.id) node.id = el.id;
-
-          const classes = Array.from(el.classList);
-          if (classes.length > 0) node.classes = classes;
-
-          // Get direct text content (not from children)
-          const textParts: string[] = [];
-          for (const child of el.childNodes) {
-            if (child.nodeType === Node.TEXT_NODE) {
-              const text = (child.textContent || "").trim();
-              if (text) textParts.push(text);
-            }
+  return withTarget(params, { tool: "dom_snapshot" }, async ({ page }) => {
+    const m = await firstMatch(page, selector);
+    if (!m) return err(`${selector} matches nothing on the page.`);
+    const tree = (await m.locator.evaluate((root, depth) => {
+      function walk(el: Element, currentDepth: number): unknown {
+        const node: Record<string, unknown> = { tag: el.tagName.toLowerCase() };
+        if (el.id) node.id = el.id;
+        const classes = Array.from(el.classList);
+        if (classes.length > 0) node.classes = classes;
+        // Direct text only, not the children's.
+        const textParts: string[] = [];
+        for (const child of el.childNodes) {
+          if (child.nodeType === Node.TEXT_NODE) {
+            const text = (child.textContent || "").trim();
+            if (text) textParts.push(text);
           }
-          if (textParts.length > 0) {
-            node.text = textParts.join(" ").substring(0, 200);
-          }
-
-          if (currentDepth < depth) {
-            const children: unknown[] = [];
-            for (const child of el.children) {
-              children.push(walk(child, currentDepth + 1));
-            }
-            if (children.length > 0) {
-              node.children = children;
-            }
-          } else if (el.children.length > 0) {
-            node.children = `[${el.children.length} children truncated]`;
-          }
-
-          return node;
         }
+        if (textParts.length > 0) node.text = textParts.join(" ").substring(0, 200);
+        if (currentDepth < depth) {
+          const children: unknown[] = [];
+          for (const child of el.children) children.push(walk(child, currentDepth + 1));
+          if (children.length > 0) node.children = children;
+        } else if (el.children.length > 0) {
+          node.children = `[${el.children.length} children truncated]`;
+        }
+        return node;
+      }
+      return walk(root, 0);
+    }, max_depth)) as Record<string, unknown>;
 
-        const root = document.querySelector(sel);
-        if (!root) return null;
-        return walk(root, 0);
-      },
-      { sel: selector, depth: maxDepth }
-    );
-
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) {
-      content.push({ type: "text", text: actionStopMsg });
-    }
-    if (assertionsMsg) {
-      content.push({ type: "text", text: assertionsMsg });
-    }
-
-    if (!tree) {
-      content.push({ type: "text", text: `No element found matching selector: ${selector}` });
-      return { content };
-    }
-
-    if (summaryOnly) {
-      const stats = summarizeTree(tree as Record<string, unknown>);
-      content.push({
-        type: "text",
-        text: JSON.stringify({
-          rootTag: (tree as { tag?: string }).tag ?? null,
-          totalNodes: stats.totalNodes,
-          maxDepthReached: stats.maxDepth,
-          truncatedBranches: stats.truncatedBranches,
-          byTag: stats.byTag,
-        }, null, 2),
+    if (summary_only) {
+      const stats = summarizeTree(tree);
+      return json({
+        root_tag: (tree as { tag?: string }).tag ?? null,
+        total_nodes: stats.totalNodes,
+        max_depth_reached: stats.maxDepth,
+        truncated_branches: stats.truncatedBranches,
+        by_tag: stats.byTag,
+        ...matchFields(selector, m),
       });
-    } else {
-      content.push({ type: "text", text: JSON.stringify(tree, null, 2) });
     }
-    return { content };
-  } finally {
-    if (cleanup) await cleanup();
-  }
+    return json({ ...matchFields(selector, m), tree });
+  });
 }
 
 function summarizeTree(node: Record<string, unknown>): {

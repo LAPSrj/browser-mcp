@@ -987,7 +987,7 @@ export async function spawnAttachCdpRelay(
                 ? ` (relay port ${current.relay_port} dead AND Windows-localhost CDP ` +
                   `port ${current.cdp_port} not responding)`
                 : ` (localhost:${current.cdp_port} not responding)`) +
-              `. The browser appears wedged. Recover with close_browser({ force: true }) ` +
+              `. The browser appears wedged. Recover with close_session({ kill_browser: true, force: true }) ` +
               `on this profile, or manually: Stop-Process -Id ${current.root_pid} -Force.`,
           );
         }
@@ -1602,7 +1602,7 @@ export async function spawnAttachCdpRelay(
 
 /**
  * Force-nuke an attach_cdp browser tree by reading the sidecar at the given
- * Windows user_data_dir. Used by close_browser({force:true}) to kill a
+ * Windows user_data_dir. Used by close_session({kill_browser:true, force:true}) to kill a
  * shared-profile browser even when other browser-mcp servers are still
  * attached. Those servers' Playwright connections will discover the
  * disconnect on their next CDP call.

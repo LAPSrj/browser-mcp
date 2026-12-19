@@ -5,7 +5,8 @@
  */
 import { sessionManager } from "../dist/core/sessions.js";
 import { listInteractiveElementsTool } from "../dist/plugins/dev/tools/list-interactive-elements.js";
-import { interactionPrimitives } from "../dist/core/primitives.js";
+import { allPrimitives } from "../dist/core/primitives.js";
+const primitives = allPrimitives();
 
 const log = (...a) => console.log("[t]", ...a);
 const fail = (m) => { console.error("[t] FAIL", m); process.exit(1); };
@@ -40,8 +41,8 @@ log(`session_id=${session.session_id}`);
 log("\nTest 1 — default scan (visible only)");
 const r1 = await listInteractiveElementsTool({ session_id: session.session_id });
 if (r1.isError) fail(`tool errored: ${JSON.stringify(r1.content)}`);
-const result = JSON.parse(r1.content[r1.content.length - 1].text);
-log(`scope=${result.scope} count=${result.count} totalMatched=${result.totalMatched} truncated=${result.truncated}`);
+const result = JSON.parse(r1.content[0].text);
+log(`count=${result.count} total_matched=${result.total_matched} truncated=${result.truncated}`);
 log(`elements found:`);
 for (const e of result.elements) {
   log(`  [${e.type}] tag=${e.tag} role=${e.role} name="${e.name}" hint=${e.selector_hint}`);
@@ -91,8 +92,8 @@ ok("role=button div gets role= selector hint");
 // ---- 2. include_hidden ----
 log("\nTest 2 — include_hidden:true should surface the hidden button");
 const r2 = await listInteractiveElementsTool({ session_id: session.session_id, include_hidden: true });
-const result2 = JSON.parse(r2.content[r2.content.length - 1].text);
-log(`count=${result2.count} totalMatched=${result2.totalMatched}`);
+const result2 = JSON.parse(r2.content[0].text);
+log(`count=${result2.count} total_matched=${result2.total_matched}`);
 const hidden = result2.elements.find((e) => e.name === "I am hidden");
 if (!hidden) fail("expected hidden button to appear with include_hidden:true");
 if (hidden.visible !== false) fail("hidden element should report visible:false");
@@ -103,15 +104,15 @@ log("\nTest 3 — scope to a specific selector");
 const r3 = await listInteractiveElementsTool({ session_id: session.session_id, scope: "h1 ~ a" });
 // h1 ~ a is a CSS selector — matches sibling anchors
 // Actually scope is the ROOT; we querySelectorAll inside it. So pass a container.
-const result3 = JSON.parse(r3.content[r3.content.length - 1].text);
+const result3 = JSON.parse(r3.content[0].text);
 log(`scoped count=${result3.count}`);
 
 // ---- 4. cap ----
 log("\nTest 4 — cap:3 returns at most 3");
 const r4 = await listInteractiveElementsTool({ session_id: session.session_id, cap: 3 });
-const result4 = JSON.parse(r4.content[r4.content.length - 1].text);
+const result4 = JSON.parse(r4.content[0].text);
 if (result4.count !== 3) fail(`expected count=3 with cap:3, got ${result4.count}`);
-if (!result4.truncated) fail("expected truncated:true when cap < totalMatched");
+if (!result4.truncated) fail("expected truncated:true when cap < total_matched");
 ok("cap respected; truncated flag set");
 
 // ---- 4b. Password fields ----
@@ -120,7 +121,7 @@ const page = sessionManager.getPage(session.session_id);
 await page.fill('input[name="pwd"]', "s3cret-pass");
 await page.fill('input[name="username"]', "nelson");
 const r4b = await listInteractiveElementsTool({ session_id: session.session_id });
-const text4b = r4b.content[r4b.content.length - 1].text;
+const text4b = r4b.content[0].text;
 if (text4b.includes("s3cret-pass")) fail("password value leaked in the default scan");
 const els4b = JSON.parse(text4b).elements;
 const pwd = els4b.find((e) => e.type === "password-input");
@@ -128,26 +129,26 @@ if (pwd?.value !== "[hidden]") fail(`filled password should read "[hidden]", got
 if (els4b.find((e) => e.type === "text-input")?.value !== "nelson") fail("text input value should still be returned");
 ok('password value reads "[hidden]"; other values unchanged');
 const r4c = await listInteractiveElementsTool({ session_id: session.session_id, include_passwords: true });
-const pwdShown = JSON.parse(r4c.content[r4c.content.length - 1].text).elements.find((e) => e.type === "password-input");
+const pwdShown = JSON.parse(r4c.content[0].text).elements.find((e) => e.type === "password-input");
 if (pwdShown?.value !== "s3cret-pass") fail(`include_passwords:true should return the value, got ${JSON.stringify(pwdShown?.value)}`);
 ok("include_passwords:true returns the value");
 // Without an aria-label the focus description falls back to the field's value.
 await page.evaluate(() => document.querySelector('input[name="pwd"]').removeAttribute("aria-label"));
-const pk = await interactionPrimitives.press_key.handler({ session_id: session.session_id, key: "End", selector: 'input[name="pwd"]' });
+const pk = await primitives.press_key.handler({ session_id: session.session_id, key: "End", selector: 'input[name="pwd"]' });
 const pkText = JSON.stringify(pk.content);
 if (pk.isError) fail(`press_key errored: ${pkText}`);
 if (pkText.includes("s3cret-pass")) fail(`press_key leaked the password: ${pkText}`);
 ok("press_key's focus description leaves out the password");
 await page.fill('input[name="pwd"]', "");
 const r4d = await listInteractiveElementsTool({ session_id: session.session_id });
-const pwdEmpty = JSON.parse(r4d.content[r4d.content.length - 1].text).elements.find((e) => e.type === "password-input");
+const pwdEmpty = JSON.parse(r4d.content[0].text).elements.find((e) => e.type === "password-input");
 if (pwdEmpty?.value !== "") fail(`empty password should read "", got ${JSON.stringify(pwdEmpty?.value)}`);
 ok('empty password reads ""');
 
 // ---- 5. Validation: missing url + session_id ----
 log("\nTest 5 — missing url + session_id errors");
-const bad = await listInteractiveElementsTool({});
-if (!bad.isError) fail("expected validation error on missing inputs");
+const bad = await listInteractiveElementsTool({}).then(() => null, (e) => e);
+if (!bad || !/session_id/.test(bad.message)) fail("expected validation error on missing inputs");
 ok("validation rejects missing inputs");
 
 await sessionManager.close(session.session_id);

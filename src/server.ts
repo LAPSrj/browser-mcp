@@ -1,9 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { screenshotTool } from "./core/screenshot.js";
-import { elementScreenshotTool } from "./core/element-screenshot.js";
 import type { ServerConfig } from "./config.js";
-import { resolveUrl } from "./utils/url.js";
+import { setBaseUrl } from "./utils/url.js";
 import {
   setLaunchConfig,
   toolContextStorage,
@@ -12,7 +10,7 @@ import {
 } from "./utils/browser.js";
 import type { PluginRegistry } from "./plugins/registry.js";
 import { resolveModes, stripUse, type UseParam } from "./utils/resolve-modes.js";
-import { actionSchema, actionsDesc, useSchemaField, browserStackFields, resultPathField } from "./utils/schemas.js";
+import { resultPathField } from "./utils/schemas.js";
 import { applyResultPath } from "./utils/result-file.js";
 import { compactErrorMessage } from "./utils/errors.js";
 import { trimMemoryWhenIdle } from "./utils/memory-trim.js";
@@ -21,17 +19,24 @@ import { sessionManager } from "./core/sessions.js";
 import { describePrompt, RESPOND_HINT, type PromptTracker } from "./core/prompts.js";
 
 /**
- * Tools that don't touch a tab's page, so they still work while a dialog is
- * held on it. Every other session tool fails fast on a tab with a held
- * dialog: click, screenshot and evaluate hang until it's answered.
+ * Tools (or a tool's actions) that don't touch a tab's page, so they still
+ * work while a dialog is held on it. Every other session call fails fast on a
+ * tab with a held dialog: click, screenshot and evaluate hang until it's answered.
  */
 const PROMPT_SAFE_TOOLS = new Set([
-  "list_prompts", "respond_prompt", "handle_next_dialog",
-  "list_sessions", "close_session", "close_browser", "browser_status", "claim_tab", "set_window", "emulate_media",
-  "list_tabs", "open_tab", "close_tab",
-  "get_cookies", "set_cookies", "clear_cookies",
-  "list_downloads", "set_download_dir", "wait_for_download",
+  "list_prompts", "respond_prompt",
+  "list_sessions", "close_session", "set_window", "emulate_media",
+  "cookies", "downloads",
 ]);
+const PROMPT_SAFE_ACTIONS: Record<string, Set<string>> = {
+  tabs: new Set(["open", "list", "close", "claim"]),
+  watches: new Set(["unwatch", "list"]),
+};
+
+function promptSafe(toolName: string, params: Record<string, unknown>): boolean {
+  if (PROMPT_SAFE_TOOLS.has(toolName)) return true;
+  return typeof params.action === "string" && !!PROMPT_SAFE_ACTIONS[toolName]?.has(params.action);
+}
 
 /** After a prompt opens mid-call, how long the call gets to finish on its own. */
 const PROMPT_GRACE_MS = 1000;
@@ -62,12 +67,12 @@ async function runWatchingPrompts(
 ): Promise<any> {
   const sessionId = typeof params.session_id === "string" ? params.session_id : undefined;
   const tabId = typeof params.tab_id === "string" ? params.tab_id : undefined;
-  const target = sessionId ? sessionManager.promptTarget(sessionId, tabId) : null;
+  const target = sessionId || tabId ? sessionManager.promptTarget(sessionId, tabId) : null;
   if (!target) return run();
   const { prompts } = target;
   const notice = (r: any) => (toolName === "list_prompts" ? r : withPromptNotice(r, prompts));
 
-  if (!PROMPT_SAFE_TOOLS.has(toolName)) {
+  if (!promptSafe(toolName, params)) {
     const blocking = prompts.blockingDialog(target.tabId);
     if (blocking) {
       return notice(errorResult(
@@ -109,10 +114,8 @@ function appendModeWarning(result: any, use: UseParam): any {
   const names = Array.isArray(use) ? use : use ? [use] : [];
   const list = names.map((n) => `"${n}"`).join(", ");
   const warning =
-    `⚠️ use: ${list} had no effect on this call. Modes apply only to calls that run in a one-shot browser ` +
-    `(multi_screenshot, or a dev tool without session_id) and to plugin tools like wp-gutenberg. They don't apply ` +
-    `to open_session, to calls with a session_id, or to attach_cdp sessions, so any login cookie the mode would ` +
-    `add was not set. For an attach_cdp profile, log in to the profile itself instead of passing use.`;
+    `use: ${list} had no effect on this call, because the call didn't open a browser. Modes apply when a call opens one: ` +
+    `a page tool without session_id or tab_id, or open_session. Any login cookie the mode would add was not set.`;
   if (result && Array.isArray(result.content)) {
     return { ...result, content: [...result.content, { type: "text" as const, text: warning }] };
   }
@@ -236,6 +239,7 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
     launchTimeout: config.launchTimeout,
     launchRetries: config.launchRetries,
   });
+  setBaseUrl(config.baseUrl);
 
   const toolTimeout = config.toolTimeout ?? 90000;
 
@@ -275,84 +279,6 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
       }) as any,
     );
   };
-
-  const urlDescription = config.baseUrl
-    ? `Absolute URL or path relative to ${config.baseUrl}`
-    : "Absolute URL";
-
-  const urlVisitDescription = urlDescription;
-
-  function resolveParams<T extends { url: string; outputDir?: string }>(params: T): T {
-    return {
-      ...params,
-      url: resolveUrl(params.url, config.baseUrl),
-      outputDir: params.outputDir ?? defaultOutputDir,
-    };
-  }
-
-  // ---------- multi_screenshot ----------
-  register(
-    "multi_screenshot",
-    "Screenshot a URL in several browsers and viewports in one call. Each runs in a one-shot browser with no cookies, login or other state. " +
-      "Use screenshot({session_id}) for a page in a session, and element_screenshot for one element. " +
-      "A full-page or clipped capture first scrolls the page to the bottom and back, so scroll-revealed content shows. " +
-      "Fails if the page can't load (TLS, DNS, refused, HTTP 5xx).",
-    {
-      url: z.string().describe(urlDescription),
-      browsers: z
-        .array(z.enum(["chromium", "firefox", "webkit"]))
-        .optional()
-        .describe('Default ["chromium"]'),
-      viewports: z
-        .array(
-          z.object({
-            width: z.number(),
-            height: z.number(),
-            label: z.string().optional(),
-          }),
-        )
-        .optional()
-        .describe("Default [{width:1280, height:720}]"),
-      fullPage: z.boolean().optional().describe("Full scrollable page (default false)"),
-      outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-      actions: z.array(actionSchema).optional().describe(actionsDesc),
-      captureConsole: z.boolean().optional().describe("Also return console logs (default false)"),
-      consoleToFile: z.boolean().optional().describe("Write console logs to a file (default false)"),
-      waitForNetworkIdle: z.boolean().optional().describe("Default true"),
-      useBrowserStack: z.boolean().optional().describe("Default false"),
-      ...browserStackFields,
-      delay: z.number().optional().describe("Extra ms before capture (default 0)"),
-      startY: z.number().optional().describe("Clip top, px from page top (default 0)"),
-      endY: z.number().optional().describe("Clip bottom, px from page top (default page bottom)"),
-      startX: z.number().optional().describe("Clip left, px from page left (default 0). Center crop of width W: (viewport.width - W) / 2"),
-      endX: z.number().optional().describe("Clip right, px from page left (default viewport width)"),
-      ...useSchemaField,
-    },
-    async (params) => screenshotTool(resolveParams(params)) as any,
-  );
-
-  // ---------- element_screenshot ----------
-  register(
-    "element_screenshot",
-    "Screenshot one element (CSS selector) of a URL in a one-shot browser with no cookies or login. " +
-      "Use screenshot({session_id, selector}) for an element in a session. " +
-      "Fails if the page can't load (TLS, DNS, refused).",
-    {
-      url: z.string().describe(urlVisitDescription),
-      selector: z.string().describe("CSS selector"),
-      browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Default "chromium"'),
-      viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("Default {width:1280, height:720}"),
-      actions: z.array(actionSchema).optional().describe(actionsDesc),
-      outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
-      inline_image: z.boolean().optional().describe(
-        "Return the PNG inline (default true). false returns only the saved path, e.g. when the file goes to visual_diff",
-      ),
-      useBrowserStack: z.boolean().optional().describe("Default false"),
-      ...browserStackFields,
-      ...useSchemaField,
-    },
-    async (params) => elementScreenshotTool(resolveParams(params)) as any,
-  );
 
   // ---------- list_modes ----------
   server.tool(

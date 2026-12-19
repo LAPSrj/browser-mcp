@@ -12,17 +12,17 @@
  *   #spin    a revealed card next to an infinite spinner
  *
  *   1. A plain Playwright element screenshot catches the cards hidden (the bug).
- *   2. element_screenshot shows every card in #row.
+ *   2. screenshot({url, selector}) shows every card in #row.
  *   3. screenshot({session_id, selector}) shows every card in #row.
  *   4. A capture of #tall shows its bottom card, which sits below the viewport.
- *   5. Full-page captures (screenshot({full_page}), multi_screenshot fullPage)
+ *   5. Full-page captures (screenshot({full_page}) in a session and one-shot)
  *      show every card and leave the page at its starting scroll position.
  *      A lazy image inside a hidden element (like the WP admin bar avatar)
  *      never loads and must not hold the wait.
  *   6. An infinite animation doesn't hold the capture until the timeout.
- *   7. multi_screenshot's clip is measured from the page top, whatever the
+ *   7. screenshot's clip is measured from the page top, whatever the
  *      actions' scroll position, and shows the revealed cards below the fold.
- *   8. design_audit, compare_element and compare_screenshot score the cards
+ *   8. design_audit and compare (an element and the window) score the cards
  *      once their reveal has finished, not mid-fade.
  *   9. align_elements captures an element with a transform transition after
  *      the transition has finished.
@@ -43,15 +43,15 @@ import { PNG } from "pngjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(__dirname, "..", "dist");
 const load = (p) => import(pathToFileURL(path.join(dist, p)).href);
-const { elementScreenshotTool } = await load("core/element-screenshot.js");
 const { screenshotTool } = await load("core/screenshot.js");
-const { capturePrimitives } = await load("core/primitives.js");
+const capturePrimitives = { screenshot: { handler: screenshotTool } };
+/** The saved path of a screenshot call's result. */
+const savedPath = (res) => (res.isError ? undefined : JSON.parse(res.content[0].text).path);
 const { sessionManager } = await load("core/sessions.js");
 const { settleElementForCapture, settlePageForCapture } = await load("utils/settle-element.js");
 const { alignElementsTool } = await load("plugins/dev/tools/align-elements.js");
 const { designAuditTool } = await load("plugins/design-compare/tools/design-audit.js");
-const { compareElementTool } = await load("plugins/dev/tools/compare-element.js");
-const { compareScreenshotTool } = await load("plugins/dev/tools/compare-screenshot.js");
+const { compareTool } = await load("plugins/dev/tools/compare.js");
 
 let passed = 0;
 let failed = 0;
@@ -138,9 +138,9 @@ try {
     await browser.close();
   }
 
-  console.log("\n2. element_screenshot");
+  console.log("\n2. screenshot({url, selector})");
   {
-    const res = await elementScreenshotTool({ url, selector: "#row", outputDir: outDir });
+    const res = await screenshotTool({ url, selector: "#row", viewport: { width: 1280, height: 720 }, output_dir: outDir });
     const img = res.content.find((c) => c.type === "image");
     const png = PNG.sync.read(Buffer.from(img.data, "base64"));
     assert(rowCardsRed(png).every(Boolean), "every card in the row is fully shown", JSON.stringify(rowCardsRed(png)));
@@ -159,7 +159,7 @@ try {
       const out = JSON.parse(res.content[0].text);
       const png = PNG.sync.read(await fs.readFile(out.path));
       assert(rowCardsRed(png).every(Boolean), "every card in the row is fully shown", JSON.stringify(rowCardsRed(png)));
-      assert(!out.warning, "no unsettled warning", out.warning);
+      assert(!res.content.some((c) => c.type === "text" && /mid-animation/.test(c.text)), "no unsettled warning");
 
       const tall = JSON.parse((await capturePrimitives.screenshot.handler({
         session_id: session.session_id,
@@ -196,29 +196,30 @@ try {
 
     const session = await sessionManager.open({ browser: "chromium", viewport: { width: 1280, height: 720 }, url });
     try {
-      const out = JSON.parse((await capturePrimitives.screenshot.handler({
+      const fullRes = await capturePrimitives.screenshot.handler({
         session_id: session.session_id,
         full_page: true,
         output_dir: outDir,
-      })).content[0].text);
+      });
+      const out = JSON.parse(fullRes.content[0].text);
       const png = PNG.sync.read(await fs.readFile(out.path));
       const red = centres.filter((c) => isRed(png, c.x, c.y)).length;
       assert(red === centres.length, "screenshot({full_page}) shows every card", `${red}/${centres.length}`);
-      assert(!out.warning, "no unsettled warning", out.warning);
+      assert(!fullRes.content.some((c) => c.type === "text" && /mid-animation/.test(c.text)), "no unsettled warning");
       const scrollY = await sessionManager.getPage(session.session_id).evaluate(() => scrollY);
       assert(scrollY === 0, "the page is back at its starting scroll position", `scrollY ${scrollY}`);
     } finally {
       await sessionManager.close(session.session_id);
     }
 
-    const res = await screenshotTool({ url, fullPage: true, outputDir: outDir });
+    const res = await screenshotTool({ url, full_page: true, viewport: { width: 1280, height: 720 }, output_dir: outDir });
     const text = res.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
-    const saved = text.match(/\S+screenshot_chromium_\S+?\.png/)?.[0];
-    assert(!!saved, "multi_screenshot saved a file", text.slice(0, 200));
+    const saved = savedPath(res);
+    assert(!!saved, "a one-shot full-page screenshot saved a file", text.slice(0, 200));
     if (saved) {
       const png = PNG.sync.read(await fs.readFile(saved));
       const red = centres.filter((c) => isRed(png, c.x, c.y)).length;
-      assert(red === centres.length, "multi_screenshot fullPage shows every card", `${red}/${centres.length}`);
+      assert(red === centres.length, "a one-shot full-page screenshot shows every card", `${red}/${centres.length}`);
     }
     assert(!/mid-animation/.test(text), "no unsettled warning");
   }
@@ -238,22 +239,21 @@ try {
   }
 
   // #row sits at page y 1500-1600, x 0-600; the page is 8700px tall.
-  const savedPath = (res) => res.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
-    .match(/\S+screenshot_chromium_\S+?\.png/)?.[0];
   const instantScroll = (y) => ({ action: "evaluate", script: `window.scrollTo({ top: ${y}, behavior: "instant" })` });
+  const vp = { width: 1280, height: 720 };
 
-  console.log("\n7. multi_screenshot clip, measured from the page top");
+  console.log("\n7. screenshot clip, measured from the page top");
   {
-    const atTop = await screenshotTool({ url, startY: 1500, endY: 1600, endX: 600, outputDir: outDir });
+    const atTop = await screenshotTool({ url, viewport: vp, start_y: 1500, end_y: 1600, end_x: 600, output_dir: outDir });
     const top = savedPath(atTop) && PNG.sync.read(await fs.readFile(savedPath(atTop)));
     assert(top && top.width === 600 && top.height === 100, "the clip is 600x100", top && `${top.width}x${top.height}`);
     assert(top && rowCardsRed(top).every(Boolean), "the clip below the fold shows every revealed card", top && JSON.stringify(rowCardsRed(top)));
 
-    const scrolled = await screenshotTool({ url, actions: [instantScroll(4000)], startY: 1500, endY: 1600, endX: 600, outputDir: outDir });
+    const scrolled = await screenshotTool({ url, viewport: vp, actions: [instantScroll(4000)], start_y: 1500, end_y: 1600, end_x: 600, output_dir: outDir });
     const s = savedPath(scrolled) && PNG.sync.read(await fs.readFile(savedPath(scrolled)));
     assert(s && rowCardsRed(s).every(Boolean), "the same clip after the actions scroll to 4000 still shows the row", s && JSON.stringify(rowCardsRed(s)));
 
-    const toBottom = await screenshotTool({ url, startY: 8600, outputDir: outDir });
+    const toBottom = await screenshotTool({ url, viewport: vp, start_y: 8600, output_dir: outDir });
     const b = savedPath(toBottom) && PNG.sync.read(await fs.readFile(savedPath(toBottom)));
     assert(b && b.height === 100, "a clip with only startY ends at the page bottom", b ? `height ${b.height}` : JSON.stringify(toBottom.content).slice(0, 200));
   }
@@ -276,27 +276,33 @@ try {
     await fs.writeFile(viewRef, solid(1280, 720, (x, y) => x < 600 && y >= 100 && y < 200));
 
     const audit = await designAuditTool({
-      url, referenceImage: rowRef, rootSelector: "#row", elements: [], viewport: { width: 1280, height: 720 }, outputDir: outDir,
+      actual: { url, selector: "#row", viewport: { width: 1280, height: 720 } }, expected: { image: rowRef }, output_dir: outDir,
     });
-    const result = JSON.parse(audit.content.find((c) => c.text.startsWith("{")).text);
-    assert(result.summary.visualDiffScore === 1, "design_audit scores the revealed row 1", `score ${result.summary.visualDiffScore}`);
-    assert(!result.summary.notSettled, "design_audit has no unsettled warning", JSON.stringify(result.summary.notSettled));
+    const result = JSON.parse(audit.content[0].text);
+    assert(result.visual.score === 1, "design_audit scores the revealed row 1", `score ${result.visual.score}`);
+    const unsettled = audit.content.slice(1).filter((c) => /mid-animation/.test(c.text));
+    assert(unsettled.length === 0, "design_audit has no unsettled warning", JSON.stringify(unsettled));
 
-    const diffOf = (res) => Number(res.content.map((c) => c.text).join("\n").match(/Diff: ([\d.]+)%/)?.[1]);
-    const el = await compareElementTool({ url, referenceImage: viewRef, selector: "#row", actions: [instantScroll(1400)], outputDir: outDir });
-    assert(diffOf(el) === 0, "compare_element finds no difference", `diff ${diffOf(el)}%`);
-    const shot = await compareScreenshotTool({ url, referenceImage: viewRef, actions: [instantScroll(1400)], outputDir: outDir });
-    assert(diffOf(shot) === 0, "compare_screenshot finds no difference", `diff ${diffOf(shot)}%`);
+    const diffOf = (res) => JSON.parse(res.content[0].text).diff_percent;
+    const el = await compareTool({
+      actual: { url, selector: "#row", actions: [instantScroll(1400)], viewport: { width: 1280, height: 720 } },
+      expected: { image: rowRef },
+      mode: "precise",
+      output_dir: outDir,
+    });
+    assert(diffOf(el) === 0, "compare (element) finds no difference", `diff ${diffOf(el)}%`);
+    const shot = await compareTool({
+      actual: { url, actions: [instantScroll(1400)] }, expected: { image: viewRef }, mode: "precise", output_dir: outDir,
+    });
+    assert(diffOf(shot) === 0, "compare (window) finds no difference", `diff ${diffOf(shot)}%`);
 
     console.log("\n9. align_elements captures the shift after its transition");
     const alignRef = path.join(outDir, "align-ref.png");
     await fs.writeFile(alignRef, solid(400, 300, (x, y) => x >= 100 && x < 200 && y >= 100 && y < 200));
-    const aligned = await alignElementsTool({
-      url: `${url}align`, referenceImage: alignRef, selectors: ["#box"], outputDir: outDir, mode: "precise",
-    });
-    const alignText = aligned.content.map((c) => c.text).join("\n");
-    const alignedPct = Number(alignText.match(/Aligned diff: ([\d.]+)%/)?.[1]);
-    assert(alignedPct === 0, "the aligned capture matches the reference", alignText.match(/Baseline diff:[^\n]*/)?.[0]);
+    const aligned = JSON.parse((await alignElementsTool({
+      actual: { url: `${url}align` }, expected: { image: alignRef }, selectors: ["#box"], output_dir: outDir, mode: "precise",
+    })).content[0].text);
+    assert(aligned.aligned?.diff_percent === 0, "the aligned capture matches the reference", `baseline ${aligned.baseline?.diff_percent}%, aligned ${aligned.aligned?.diff_percent}%`);
   }
 
   console.log("\n10. Waiting on an iframe's document");

@@ -7,13 +7,11 @@
  */
 import { z } from "zod";
 import { sessionManager } from "../dist/core/sessions.js";
-import { pageMetadataTool } from "../dist/plugins/dev/tools/page-metadata.js";
+import { pageMetadataTool } from "../dist/core/page-metadata.js";
 import { domSnapshotTool } from "../dist/plugins/dev/tools/dom-snapshot.js";
-import { consoleCaptureTool } from "../dist/plugins/dev/tools/console-capture.js";
-import { schemaExtractTool } from "../dist/plugins/dev/tools/schema-extract.js";
+import { pageLogTool } from "../dist/plugins/dev/tools/page-log.js";
 import { accessibilitySnapshotTool } from "../dist/plugins/dev/tools/accessibility.js";
 import { computedStylesTool } from "../dist/plugins/dev/tools/computed-styles.js";
-import { networkLogTool } from "../dist/plugins/dev/tools/network-log.js";
 import { performanceMetricsTool } from "../dist/plugins/dev/tools/performance.js";
 
 const log = (...a) => console.log("[t]", ...a);
@@ -76,33 +74,30 @@ try {
     pageMetadataTool({ session_id: session.session_id })
   );
   await runAndCheck("dom_snapshot via session_id", () =>
-    domSnapshotTool({ session_id: session.session_id, selector: "body", maxDepth: 2 })
+    domSnapshotTool({ session_id: session.session_id, selector: "body", max_depth: 2 })
   );
   await runAndCheck("accessibility_snapshot via session_id", () =>
-    accessibilitySnapshotTool({ session_id: session.session_id, summaryOnly: true })
+    accessibilitySnapshotTool({ session_id: session.session_id, summary_only: true })
   );
-  await runAndCheck("computed_styles via session_id (no includeSource)", () =>
+  await runAndCheck("computed_styles via session_id (no include_source)", () =>
     computedStylesTool({ session_id: session.session_id, selector: "h1", filter: "all", properties: ["color", "display"] })
   );
-  await runAndCheck("computed_styles via session_id WITH includeSource (CDP path)", () =>
-    computedStylesTool({ session_id: session.session_id, selector: "h1", includeSource: true, properties: ["color"] })
+  await runAndCheck("computed_styles via session_id WITH include_source (CDP path)", () =>
+    computedStylesTool({ session_id: session.session_id, selector: "h1", include_source: true, properties: ["color"] })
   );
-  await runAndCheck("schema_extract via session_id", () =>
-    schemaExtractTool({ session_id: session.session_id, summaryOnly: true })
+  await runAndCheck("page_metadata json_ld via session_id", () =>
+    pageMetadataTool({ session_id: session.session_id, json_ld: true, summary_only: true })
   );
-  await runAndCheck("console_capture via session_id (empty session, no logs)", () =>
-    consoleCaptureTool({ session_id: session.session_id, summaryOnly: true })
-  );
-  await runAndCheck("network_log via session_id (no activity)", () =>
-    networkLogTool({ session_id: session.session_id, summaryOnly: true })
+  await runAndCheck("page_log via session_id (no activity)", () =>
+    pageLogTool({ session_id: session.session_id, summary_only: true })
   );
   await runAndCheck("performance_metrics via session_id", () =>
-    performanceMetricsTool({ session_id: session.session_id, summaryOnly: true })
+    performanceMetricsTool({ session_id: session.session_id, summary_only: true })
   );
 
   // ---- Part 3: confirm validation rejects "no session_id, no url" ----
   log("\n=== Part 3: missing-url-and-session_id rejection ===");
-  const missing = await pageMetadataTool({});
+  const missing = await pageMetadataTool({}).then((r) => r, (e) => ({ isError: true, thrown: e.message }));
   if (!missing.isError) fail("expected page_metadata with no inputs to error");
   ok("page_metadata with no url/session_id correctly errors");
 

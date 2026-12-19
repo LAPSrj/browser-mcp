@@ -89,7 +89,18 @@ log(`parent ${parentUrl}  →  iframe ${childUrl}  (different ports = OOPIF)`);
 const primitives = await import("../dist/core/primitives.ts.js").catch(async () =>
   await import("../dist/core/primitives.js"),
 );
-const { interactionPrimitives, waitPrimitives, readPrimitives } = primitives;
+const tools = primitives.allPrimitives();
+const interactionPrimitives = tools;
+const waitPrimitives = { wait_for_selector: tools.wait };
+/** dom_query for one element: its text, or one attribute's value. */
+const read = async (session_id, selector, attribute) => {
+  const r = await tools.dom_query.handler({
+    session_id,
+    queries: [{ selector, fields: attribute ? ["attributes"] : ["text"], ...(attribute ? { attributes: [attribute] } : {}) }],
+  });
+  const el = JSON.parse(r.content[0].text).results[0]?.element;
+  return attribute ? { value: el?.attributes?.[attribute] } : (el?.text ?? "");
+};
 
 const session = await sessionMgr.open({ url: parentUrl });
 log(`session_id=${session.session_id}`);
@@ -102,7 +113,7 @@ try {
     state: "visible",
     timeout: 5000,
   });
-  pass("wait_for_selector resolves through `>>>` into OOPIF child");
+  pass("wait with selector resolves through `>>>` into OOPIF child");
   passed++;
 
   // Regression: non-frame selector still works.
@@ -112,12 +123,8 @@ try {
   });
   check(!r1.isError, "click on parent (non-frame selector) — no error");
 
-  const parentClicked = await readPrimitives.get_attribute.handler({
-    session_id: session.session_id,
-    selector: "#parentBtn",
-    attribute: "data-clicked",
-  });
-  const parentJson = JSON.parse(parentClicked.content[0].text);
+  const parentClicked = await read(session.session_id, "#parentBtn", "data-clicked");
+  const parentJson = parentClicked;
   check(parentJson.value === "1", `parent button data-clicked='1' (got '${parentJson.value}')`);
 
   // Click child sendButton via `>>>`.
@@ -127,19 +134,12 @@ try {
   });
   check(!r2.isError, "click `#childFrame >>> #sendButton` — no error");
 
-  const sendClicked = await readPrimitives.get_attribute.handler({
-    session_id: session.session_id,
-    selector: "#childFrame >>> #sendButton",
-    attribute: "data-clicked",
-  });
-  const sendJson = JSON.parse(sendClicked.content[0].text);
+  const sendClicked = await read(session.session_id, "#childFrame >>> #sendButton", "data-clicked");
+  const sendJson = sendClicked;
   check(sendJson.value === "1", `child sendButton data-clicked='1' inside OOPIF (got '${sendJson.value}')`);
 
-  const count1 = await readPrimitives.get_text.handler({
-    session_id: session.session_id,
-    selector: "#childFrame >>> #clickCount",
-  });
-  check(count1.content[0].text.trim() === "1", `child clickCount = 1 after first click (got '${count1.content[0].text.trim()}')`);
+  const count1 = await read(session.session_id, "#childFrame >>> #clickCount");
+  check(count1.trim() === "1", `child clickCount = 1 after first click (got '${count1.trim()}')`);
 
   // Type into child input via `>>>`, then click send, verify lastValue reflects it.
   await interactionPrimitives.type_text.handler({
@@ -153,17 +153,11 @@ try {
     selector: "#childFrame >>> #sendButton",
   });
 
-  const lastVal = await readPrimitives.get_text.handler({
-    session_id: session.session_id,
-    selector: "#childFrame >>> #lastValue",
-  });
-  check(lastVal.content[0].text.trim() === "hello oopif", `child lastValue reflects typed text (got '${lastVal.content[0].text.trim()}')`);
+  const lastVal = await read(session.session_id, "#childFrame >>> #lastValue");
+  check(lastVal.trim() === "hello oopif", `child lastValue reflects typed text (got '${lastVal.trim()}')`);
 
-  const count2 = await readPrimitives.get_text.handler({
-    session_id: session.session_id,
-    selector: "#childFrame >>> #clickCount",
-  });
-  check(count2.content[0].text.trim() === "2", `child clickCount = 2 after second click (got '${count2.content[0].text.trim()}')`);
+  const count2 = await read(session.session_id, "#childFrame >>> #clickCount");
+  check(count2.trim() === "2", `child clickCount = 2 after second click (got '${count2.trim()}')`);
 
   // hover regression on child
   await interactionPrimitives.hover.handler({

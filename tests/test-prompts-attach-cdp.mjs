@@ -70,8 +70,9 @@ let sid;
 try {
   const open = await call("open_session", openArgs);
   sid = JSON.parse(first(open)).session_id;
+  const mainTab = JSON.parse(first(open)).active_tab_id;
   check(!open.isError && sid, "open_session attach_cdp", text(open));
-  const status = JSON.parse(first(await call("browser_status", { session_id: sid })));
+  const status = JSON.parse(first(await call("list_sessions", { session_id: sid }))).shared_browser ?? {};
   console.log(`  (attached_via ${status.attached_via}, profile ${status.user_data_dir})`);
 
   if (profile && status.attached_via === "spawn") {
@@ -85,7 +86,7 @@ try {
 
   console.log("1. dialog");
   const confirmCall = await call("evaluate_script", { session_id: sid, waitForNetworkIdle: false, script: "window.r = confirm('Delete post?'); return window.r" });
-  check(/confirm\(\) on tab main: "Delete post\?"/.test(text(confirmCall)), "confirm() is held and listed", text(confirmCall));
+  check(new RegExp(`confirm\\(\\) on tab ${mainTab}: "Delete post\\?"`).test(text(confirmCall)), "confirm() is held and listed", text(confirmCall));
   let [p] = await prompts(sid);
   await call("respond_prompt", { session_id: sid, prompt_id: p?.prompt_id, action: "accept" });
   check((await evalValue(sid, "return window.r")) === true, "accept: confirm() returned true");
@@ -137,9 +138,9 @@ try {
   check(/HTTP login \(basic/.test(text(nav)), "navigate result lists the login", text(nav));
   [p] = await prompts(sid);
   await call("respond_prompt", { session_id: sid, prompt_id: p?.prompt_id, action: "accept", username: "agent", password: "secret" });
-  await call("wait_for_load_state", { session_id: sid });
-  const body = await call("get_text", { session_id: sid });
-  check(/"authenticated": true/.test(first(body)), "credentials load the page", text(body));
+  await call("wait", { session_id: sid, load_state: "load" });
+  const body = await call("dom_query", { session_id: sid, queries: [{ selector: "body", fields: ["text"] }] });
+  check(/"authenticated": true/.test(JSON.parse(first(body)).results[0]?.element?.text ?? ""), "credentials load the page", text(body));
 
   console.log("4. grant after reopening");
   await call("close_session", { session_id: sid });

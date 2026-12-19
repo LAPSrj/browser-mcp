@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Phase 2 multi-server primitives: close_browser (polite + force),
- * claim_tab (URL-pattern match on unowned pages), list_tabs with
- * include_other_agents=true.
+ * Phase 2 multi-server primitives: close_session with kill_browser (polite +
+ * force), tabs action "claim" (URL-pattern match on unowned pages), tabs
+ * action "list" with include_other_agents=true.
  */
 import { execFileSync } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
@@ -40,12 +40,12 @@ function cleanupGlobal() {
 }
 
 async function main() {
-  // ---- Test 1: close_browser polite — refuses when others attached ----
+  // ---- Test 1: kill_browser polite — refuses when others attached ----
   // Simulate another browser-mcp server by writing a fake attached_sessions
   // entry directly to the sidecar with a foreign-but-alive PID. We do NOT
   // open a real session for that entry — it represents a session in another
   // Node process.
-  log("\n=== Test 1 — close_browser({force:false}) refuses when other sessions attached ===");
+  log("\n=== Test 1 — close_session({kill_browser:true, force:false}) refuses when other sessions attached ===");
   const sA = await sessionManager.open({ attach_cdp: true, user_data_dir: PROFILE_WIN });
   log(`A=${sA.session_id.slice(0, 8)}`);
 
@@ -61,22 +61,22 @@ async function main() {
   log(`injected fake foreign session entry with browser_mcp_pid=${foreignPid}`);
 
   const polite = await sessionManager.closeBrowser(sA.session_id, false);
-  log(`close_browser({force:false}) result: killed=${polite.killed}, force_used=${polite.force_used}, reason=${polite.reason?.slice(0, 100)}`);
-  if (polite.killed) fail("expected polite close_browser to refuse when others attached");
+  log(`close_session({kill_browser:true, force:false}) result: killed=${polite.killed}, force_used=${polite.force_used}, reason=${polite.reason?.slice(0, 100)}`);
+  if (polite.killed) fail("expected polite kill_browser to refuse when others attached");
   if (!polite.reason || !/refused/.test(polite.reason)) fail("expected refusal reason");
-  ok("polite close_browser correctly refused with explanation");
+  ok("polite kill_browser correctly refused with explanation");
 
-  if (procsCount(PROFILE_WIN) === 0) fail("polite close_browser actually killed the browser anyway");
+  if (procsCount(PROFILE_WIN) === 0) fail("polite kill_browser actually killed the browser anyway");
   ok("browser is still alive after polite refusal");
 
-  // ---- Test 2: close_browser force — nukes anyway ----
-  log("\n=== Test 2 — close_browser({force:true}) nukes even with others attached ===");
+  // ---- Test 2: kill_browser force — nukes anyway ----
+  log("\n=== Test 2 — close_session({kill_browser:true, force:true}) nukes even with others attached ===");
   const beforeProcs = procsCount(PROFILE_WIN);
   log(`procs before force-close: ${beforeProcs}`);
 
   const forceful = await sessionManager.closeBrowser(sA.session_id, true);
-  log(`close_browser({force:true}) result: killed=${forceful.killed}, force_used=${forceful.force_used}, abandoned=${forceful.other_sessions_abandoned}, own_closed=${forceful.own_sessions_closed.length}`);
-  if (!forceful.killed) fail("expected force close_browser to kill");
+  log(`close_session({kill_browser:true, force:true}) result: killed=${forceful.killed}, force_used=${forceful.force_used}, abandoned=${forceful.other_sessions_abandoned}, own_closed=${forceful.own_sessions_closed.length}`);
+  if (!forceful.killed) fail("expected force kill_browser to kill");
   if (!forceful.force_used) fail("expected force_used to be true");
   if (forceful.other_sessions_abandoned < 1) fail("expected at least 1 abandoned session");
   await wait(2000);
@@ -85,15 +85,15 @@ async function main() {
   log(`procs after force-close: ${afterProcs}`);
   if (afterProcs !== 0) fail(`expected 0 procs after force, got ${afterProcs}`);
   if (readSidecar(PROFILE_WSL)) fail("sidecar should be gone after force-close");
-  ok("force close_browser nuked browser tree + removed sidecar");
+  ok("force kill_browser nuked browser tree + removed sidecar");
   await wait(500);
 
-  // ---- Test 3: claim_tab on a true orphan ----
+  // ---- Test 3: tabs claim on a true orphan ----
   // True orphans are pages in the context with NO opener — created by
   // direct context.newPage() rather than as popups from another page.
   // (rel=noopener affects window.opener JS-side but CDP's Target.openerId
   // still tracks parent-child, so the opener-filter claims those normally.)
-  log("\n=== Test 3 — claim_tab on a true orphan (context.newPage with no opener) ===");
+  log("\n=== Test 3 — tabs claim on a true orphan (context.newPage with no opener) ===");
   const sC = await sessionManager.open({ attach_cdp: true, user_data_dir: PROFILE_WIN });
 
   // Create an orphan: a page with no opener. context.newPage() does this
@@ -115,22 +115,22 @@ async function main() {
     session_id: sC.session_id,
     url_pattern: "orphan-target",
   });
-  log(`claim_tab returned: tab_id=${claimed.tab_id}, url=${claimed.url.slice(0, 60)}`);
+  log(`tabs claim returned: tab_id=${claimed.tab_id}, url=${claimed.url.slice(0, 60)}`);
   const tabsAfterClaim = sessionManager.list().find((s) => s.session_id === sC.session_id).tabs;
   log(`session tabs after claim: ${tabsAfterClaim.length}`);
   if (tabsAfterClaim.length !== 2) fail(`expected 2 tabs after claim, got ${tabsAfterClaim.length}`);
   if (!tabsAfterClaim.find((t) => t.tab_id === claimed.tab_id)) fail("claimed tab not in session.tabs");
-  ok("claim_tab successfully claimed orphan; tab is now switchable/closable");
+  ok("tabs claim successfully claimed orphan; tab is now switchable/closable");
 
-  // Verify switch_tab works on the claimed tab
+  // Verify tabs switch works on the claimed tab
   await sessionManager.switchTab(sC.session_id, claimed.tab_id);
   const claimedPage = sessionManager.getPage(sC.session_id);
   const title = await claimedPage.evaluate(() => document.title);
-  if (title !== "orphan-target") fail(`switch_tab to claimed tab returned wrong page (title=${title})`);
-  ok("switch_tab + getPage work on claimed tab");
+  if (title !== "orphan-target") fail(`tabs switch to claimed tab returned wrong page (title=${title})`);
+  ok("tabs switch + getPage work on claimed tab");
 
-  // ---- Test 4: claim_tab refuses with no match ----
-  log("\n=== Test 4 — claim_tab errors when no unowned page matches ===");
+  // ---- Test 4: tabs claim refuses with no match ----
+  log("\n=== Test 4 — tabs claim errors when no unowned page matches ===");
   let claimFailed = false;
   try {
     await sessionManager.claimTab({ session_id: sC.session_id, url_pattern: "nonexistent-12345" });
@@ -138,17 +138,17 @@ async function main() {
     claimFailed = true;
     if (!/no unowned page/.test(e.message)) fail(`unexpected error: ${e.message}`);
   }
-  if (!claimFailed) fail("expected claim_tab to throw when no match");
-  ok("claim_tab errors clearly when no match");
+  if (!claimFailed) fail("expected tabs claim to throw when no match");
+  ok("tabs claim errors clearly when no match");
 
-  // ---- Test 5: list_tabs with include_other_agents reports orphans ----
-  log("\n=== Test 5 — list_tabs include_other_agents surfaces unowned pages ===");
+  // ---- Test 5: tabs list with include_other_agents reports orphans ----
+  log("\n=== Test 5 — tabs list include_other_agents surfaces unowned pages ===");
   // Create another orphan via direct context.newPage()
   const orphanPage2 = await ctx.newPage();
   await orphanPage2.goto("data:text/html,<title>second-orphan</title>", { waitUntil: "domcontentloaded" });
   await wait(500);
 
-  // Simulate calling the list_tabs primitive's enriched mode by replicating
+  // Simulate calling tabs list's include_other_agents mode by replicating
   // its logic directly (the primitives.ts handler isn't directly importable
   // without firing up the MCP server). Verify it surfaces the orphan.
   const session = sessionManager.get(sC.session_id);

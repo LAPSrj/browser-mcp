@@ -114,7 +114,7 @@ try {
   const fixedInfo = await getBlockInfoById(page, fixedId);
   const contentAfterFix = await editedContent(page);
   assert(fixedInfo !== null, "getBlockInfoById resolves the inserted body block");
-  assert(fixedInfo?.isValid === true, "inserted block isValid");
+  assert(fixedInfo?.is_valid === true, "inserted block is_valid");
   assert((await bodyOrderLen(page, pcId)) === bodyBefore + 1, "body grew by one");
   assert(contentAfterFix.includes("FSE-FIX"), "fixed block syncs into getEditedPostContent()");
   assert((await rootOrderLen(page)) === rootBefore, "template root count unchanged (no template mutation)");

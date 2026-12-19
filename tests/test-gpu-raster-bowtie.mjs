@@ -7,7 +7,7 @@
  * curved parts. Captures must match the SwiftShader (software) render.
  *
  * Coverage:
- *  1. screenshot + element_screenshot tools (one-off launch, BROWSER_MCP_GPU=1)
+ *  1. screenshot tool, window and element captures (one-shot browser, BROWSER_MCP_GPU=1)
  *  2. open_session headless (BROWSER_MCP_GPU=1)
  *  3. WSL only: open_session headed with GPU off, the default (headed
  *     Chromium picks d3d12 + GPU raster on its own, so this path needs the
@@ -27,7 +27,6 @@ const { chromium } = await import("playwright");
 const { PNG } = await import("pngjs");
 const { default: pixelmatch } = await import("pixelmatch");
 const { screenshotTool } = await dist("core/screenshot.js");
-const { elementScreenshotTool } = await dist("core/element-screenshot.js");
 const { sessionManager } = await dist("core/sessions.js");
 const { isWsl } = await dist("utils/wsl.js");
 
@@ -99,8 +98,8 @@ function checkCaptures(label, box, arcs) {
 }
 
 async function viaScreenshotTool(url) {
-  const res = await screenshotTool({ url, viewports: [VIEWPORT], outputDir: "/tmp/bm-bowtie-test", waitForNetworkIdle: false });
-  const file = res.content.map((c) => c.text).join(" ").match(/Saved: (\S+)/)?.[1];
+  const res = await screenshotTool({ url, viewport: VIEWPORT, output_dir: "/tmp/bm-bowtie-test", wait_for_network_idle: false, inline_image: false });
+  const file = res.isError ? undefined : JSON.parse(res.content[0].text).path;
   if (!file) throw new Error(`screenshot tool returned no file: ${JSON.stringify(res.content)}`);
   return readFileSync(file);
 }
@@ -134,15 +133,15 @@ process.env.BROWSER_MCP_GPU = "1";
 console.log("\n=== 1. screenshot tool, BROWSER_MCP_GPU=1 ===");
 await section("screenshot", async () => [await viaScreenshotTool(BOX_URL), await viaScreenshotTool(ARCS_URL)]);
 
-console.log("\n=== 1b. element_screenshot tool, BROWSER_MCP_GPU=1 ===");
+console.log("\n=== 1b. screenshot tool with selector, BROWSER_MCP_GPU=1 ===");
 try {
-  const res = await elementScreenshotTool({ url: BOX_URL, selector: "#box", viewport: VIEWPORT, outputDir: "/tmp/bm-bowtie-test" });
-  const file = res.content.map((c) => c.text ?? "").join(" ").match(/Saved: (\S+)/)?.[1];
-  if (!file) throw new Error(`element_screenshot returned no file: ${res.content.map((c) => c.text ?? "").join(" ")}`);
+  const res = await screenshotTool({ url: BOX_URL, selector: "#box", viewport: VIEWPORT, output_dir: "/tmp/bm-bowtie-test", inline_image: false });
+  const file = res.isError ? undefined : JSON.parse(res.content[0].text).path;
+  if (!file) throw new Error(`screenshot returned no file: ${res.content.map((c) => c.text ?? "").join(" ")}`);
   const wedges = boxBowtie(readFileSync(file));
-  check(wedges.length === 0, "element_screenshot: rounded box has no bowtie", `wrong pixels at ${wedges.join(", ")}`);
+  check(wedges.length === 0, "element capture: rounded box has no bowtie", `wrong pixels at ${wedges.join(", ")}`);
 } catch (e) {
-  check(false, "element_screenshot: capture succeeds", e.message.split("\n")[0]);
+  check(false, "element capture succeeds", e.message.split("\n")[0]);
 }
 
 console.log("\n=== 2. open_session headless, BROWSER_MCP_GPU=1 ===");

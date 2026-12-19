@@ -238,7 +238,7 @@ try {
   const wheels = ev.filter((e) => e.t === "wheel");
   check(wheels.length >= 5 && ev.some((e) => e.t === "click" && e.id === "far"), "an element out of view is wheeled to, then clicked", { wheels: wheels.length });
   const sc = await call("scroll", { session_id: sid, y: -500 });
-  const m = /y=(-?\d+)/.exec(first(sc));
+  const m = /"moved_y": (-?\d+)/.exec(first(sc));
   ev = await evalValue(sid, EVENTS);
   check(m && Number(m[1]) <= -380 && Number(m[1]) >= -620 && ev.some((e) => e.t === "wheel"), "scroll by y uses the wheel and reports the distance", first(sc));
   await call("scroll", { session_id: sid, to: "top" });

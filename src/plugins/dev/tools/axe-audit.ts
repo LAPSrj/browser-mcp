@@ -1,10 +1,6 @@
-import type { Page } from "playwright";
 import type { AxeBuilder } from "@axe-core/playwright";
-import type { AnyAction } from "../../../utils/actions.js";
-import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
-import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
-import { navigateTo } from "../../../utils/navigate.js";
-import { sessionManager } from "../../../core/sessions.js";
+import { withTarget, type TargetParams } from "../../../utils/target.js";
+import { json } from "../../../utils/result.js";
 
 export type AxeTag =
   | "wcag2a"
@@ -18,80 +14,20 @@ export type AxeTag =
   | "section508"
   | "experimental";
 
-export interface AxeAuditParams extends BrowserStackTarget {
-  url?: string;
-  session_id?: string;
-  tab_id?: string;
-  browser?: string;
-  viewport?: { width: number; height: number };
-  actions?: AnyAction[];
-  waitForNetworkIdle?: boolean;
-  useBrowserStack?: boolean;
+export interface AxeAuditParams extends TargetParams {
   include?: string[];
   exclude?: string[];
   tags?: AxeTag[];
   rules?: string[];
-  disableRules?: string[];
-  resultTypes?: Array<"violations" | "passes" | "incomplete" | "inapplicable">;
-  summaryOnly?: boolean;
+  disable_rules?: string[];
+  result_types?: Array<"violations" | "passes" | "incomplete" | "inapplicable">;
+  summary_only?: boolean;
 }
 
 export async function axeAuditTool(params: AxeAuditParams) {
-  const {
-    url,
-    session_id,
-    tab_id,
-    browser = "chromium",
-    viewport = { width: 1280, height: 720 },
-    actions = [],
-    waitForNetworkIdle = true,
-    useBrowserStack = false,
-    include,
-    exclude,
-    tags,
-    rules,
-    disableRules,
-    resultTypes,
-    summaryOnly = false,
-  } = params;
+  const { include, exclude, tags, rules, disable_rules: disableRules, result_types: resultTypes, summary_only: summaryOnly = false } = params;
 
-  if (!session_id && !url) {
-    return {
-      content: [{ type: "text" as const, text: "url is required when session_id is not provided" }],
-      isError: true,
-    };
-  }
-
-  let page: Page;
-  let cleanup: (() => Promise<void>) | null = null;
-
-  if (session_id) {
-    sessionManager.touch(session_id);
-    page = sessionManager.getPage(session_id, tab_id);
-  } else {
-    const session = await launchSession({
-      browser: browser as BrowserName,
-      viewport,
-      useBrowserStack,
-      ...pickBrowserStack(params),
-    });
-    page = session.page;
-    cleanup = () => closeSession(session);
-  }
-
-  try {
-    if (url) {
-      await navigateTo(page, url, waitForNetworkIdle);
-    }
-
-    let actionStopMsg: string | undefined;
-    let assertionsMsg: string | undefined;
-    if (actions.length > 0) {
-      const { stoppedAt, assertions } = await runActions(page, actions);
-      if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
-      assertionsMsg = formatAssertions(assertions);
-    }
-
+  return withTarget(params, { tool: "axe_audit" }, async ({ page }) => {
     const { AxeBuilder } = await import("@axe-core/playwright");
     let axe = new AxeBuilder({ page });
     if (include && include.length > 0) axe = axe.include(include);
@@ -114,8 +50,8 @@ export async function axeAuditTool(params: AxeAuditParams) {
         incomplete: raw.incomplete.length,
         inapplicable: raw.inapplicable.length,
       },
-      violationsByImpact: countByImpact(raw.violations),
-      testEngine: raw.testEngine,
+      violations_by_impact: countByImpact(raw.violations),
+      test_engine: raw.testEngine,
     };
 
     const wanted = new Set(resultTypes ?? ["violations", "incomplete"]);
@@ -125,17 +61,11 @@ export async function axeAuditTool(params: AxeAuditParams) {
     if (wanted.has("passes")) body.passes = compactResults(raw.passes);
     if (wanted.has("inapplicable")) body.inapplicable = compactResults(raw.inapplicable);
 
-    const content: Array<{ type: string; text: string }> = [];
-    if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
-    if (assertionsMsg) content.push({ type: "text", text: assertionsMsg });
-    content.push({
-      type: "text",
-      text: JSON.stringify(summaryOnly ? summary : body, null, 2),
-    });
-    return { content };
-  } finally {
-    if (cleanup) await cleanup();
-  }
+    return {
+      ...json(summaryOnly ? { summary } : body),
+      _summary: `${raw.violations.length} violations, ${raw.incomplete.length} incomplete.`,
+    };
+  });
 }
 
 type AxeResult = Awaited<ReturnType<InstanceType<typeof AxeBuilder>["analyze"]>>;
@@ -156,11 +86,11 @@ function compactResults(results: AxeRuleResult[]): Array<Record<string, unknown>
     impact: r.impact ?? null,
     tags: r.tags,
     help: r.help,
-    helpUrl: r.helpUrl,
+    help_url: r.helpUrl,
     nodes: r.nodes.map((n) => ({
       target: n.target,
       html: n.html,
-      failureSummary: n.failureSummary ?? null,
+      failure_summary: n.failureSummary ?? null,
     })),
   }));
 }

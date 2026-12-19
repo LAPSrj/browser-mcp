@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Edge case test runner for design_compare tool.
+ * Edge case test runner for design_audit's CSS and layout checks (no expected side).
  * Runs against test-fixtures/design-compare-test.html via file:// URL.
  *
  * Usage: node test-fixtures/run-edge-cases.mjs
@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const testHtml = `file://${path.resolve(__dirname, "design-compare-test.html")}`;
 
-const { designCompareTool } = await import("../../dist/plugins/design-compare/tools/design-compare.js");
+const { designAuditTool } = await import("../../dist/plugins/design-compare/tools/design-audit.js");
 
 let passed = 0;
 let failed = 0;
@@ -34,8 +34,8 @@ function parseResult(toolResult) {
 // ---- Test 1: Basic property comparison (matches + mismatches) ----
 console.log("\n=== Test 1: Basic property comparison ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "heading",
@@ -51,9 +51,9 @@ console.log("\n=== Test 1: Basic property comparison ===");
       },
     ],
   }));
-  assert(result.summary.elementsFound === 1, "element found");
-  assert(result.summary.matches === 5, "5 properties match");
-  assert(result.summary.mismatches === 1, "1 property mismatches (padding)");
+  assert(result.summary.elements_found === 1, "element found");
+  assert(result.summary.property_matches === 5, "5 properties match");
+  assert(result.summary.property_mismatches === 1, "1 property mismatches (padding)");
   const paddingResult = result.elements[0].results.find((r) => r.property === "padding");
   assert(paddingResult && !paddingResult.match, "padding is a mismatch");
   assert(paddingResult?.delta, "padding has a delta");
@@ -62,8 +62,8 @@ console.log("\n=== Test 1: Basic property comparison ===");
 // ---- Test 2: Element not found ----
 console.log("\n=== Test 2: Element not found ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "ghost",
@@ -73,15 +73,15 @@ console.log("\n=== Test 2: Element not found ===");
     ],
   }));
   assert(result.elements[0].found === false, "element reported as not found");
-  assert(result.summary.elementsFound === 0, "elementsFound is 0");
-  assert(result.summary.mismatches === 2, "all expected properties counted as mismatches");
+  assert(result.summary.elements_found === 0, "elements_found is 0");
+  assert(result.summary.property_mismatches === 2, "all expected properties counted as mismatches");
 }
 
 // ---- Test 3: Empty expected (no properties) ----
 console.log("\n=== Test 3: Empty expected ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "heading-bbox-only",
@@ -91,16 +91,16 @@ console.log("\n=== Test 3: Empty expected ===");
     ],
   }));
   assert(result.elements[0].found === true, "element found");
-  assert(result.elements[0].boundingBox !== undefined, "bounding box returned");
+  assert(result.elements[0].bounding_box !== undefined, "bounding box returned");
   assert(result.elements[0].results.length === 0, "no property results");
-  assert(result.summary.matches === 0 && result.summary.mismatches === 0, "zero matches and mismatches");
+  assert(result.summary.property_matches === 0 && result.summary.property_mismatches === 0, "zero matches and mismatches");
 }
 
 // ---- Test 4: Malformed selector ----
 console.log("\n=== Test 4: Malformed selector ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "bad-selector",
@@ -115,14 +115,14 @@ console.log("\n=== Test 4: Malformed selector ===");
 // ---- Test 5: Pseudo-element exists ----
 console.log("\n=== Test 5: Pseudo-element exists ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "eyebrow",
         selector: ".eyebrow.with-pseudo",
         expected: { "font-size": "14px" },
-        pseudoElements: {
+        pseudo_elements: {
           "::before": {
             "width": "60px",
             "height": "4px",
@@ -132,7 +132,7 @@ console.log("\n=== Test 5: Pseudo-element exists ===");
       },
     ],
   }));
-  const pseudo = result.elements[0].pseudoElements?.[0];
+  const pseudo = result.elements[0].pseudo_elements?.[0];
   assert(pseudo?.found === true, "pseudo-element found");
   assert(pseudo?.matches === 3, "all 3 pseudo properties match");
 }
@@ -140,20 +140,20 @@ console.log("\n=== Test 5: Pseudo-element exists ===");
 // ---- Test 6: Pseudo-element doesn't exist ----
 console.log("\n=== Test 6: Pseudo-element doesn't exist ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "no-pseudo",
         selector: ".no-pseudo",
         expected: { "font-size": "16px" },
-        pseudoElements: {
+        pseudo_elements: {
           "::before": { "width": "60px" },
         },
       },
     ],
   }));
-  const pseudo = result.elements[0].pseudoElements?.[0];
+  const pseudo = result.elements[0].pseudo_elements?.[0];
   assert(pseudo?.found === false, "pseudo-element reported as not found");
   assert(pseudo?.mismatches === 1, "pseudo property counted as mismatch");
 }
@@ -161,19 +161,19 @@ console.log("\n=== Test 6: Pseudo-element doesn't exist ===");
 // ---- Test 7: Empty elements array ----
 console.log("\n=== Test 7: Empty elements array ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
   }));
-  assert(result.summary.totalElements === 0, "totalElements is 0");
+  assert(result.summary.total_elements === 0, "total_elements is 0");
   assert(result.elements.length === 0, "empty elements array");
 }
 
 // ---- Test 8: Layout gap measurement ----
 console.log("\n=== Test 8: Layout gap measurement ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
     layout: {
       gaps: [
@@ -191,8 +191,8 @@ console.log("\n=== Test 8: Layout gap measurement ===");
 // ---- Test 9: Layout gap with missing element ----
 console.log("\n=== Test 9: Layout gap with missing element ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
     layout: {
       gaps: [
@@ -211,12 +211,12 @@ console.log("\n=== Test 9: Layout gap with missing element ===");
 // ---- Test 10: Containment (child within parent) ----
 console.log("\n=== Test 10: Containment check ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
     layout: {
       containment: [
-        { child: ".child-a", parent: ".container", expectClipped: false },
+        { child: ".child-a", parent: ".container", expect_clipped: false },
       ],
     },
   }));
@@ -227,16 +227,16 @@ console.log("\n=== Test 10: Containment check ===");
 // ---- Test 11: Containment (child overflows parent) ----
 console.log("\n=== Test 11: Containment overflow ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
     layout: {
       containment: [
-        { child: ".overflow-child", parent: ".container", expectClipped: true },
+        { child: ".overflow-child", parent: ".container", expect_clipped: true },
       ],
     },
   }));
-  assert(result.layout?.containment?.[0]?.match === true, "overflow child expectClipped=true matches");
+  assert(result.layout?.containment?.[0]?.match === true, "overflow child expect_clipped=true matches");
   assert(result.layout?.containment?.[0]?.contained === false, "contained is false (overflows)");
   assert(result.layout?.containment?.[0]?.overflow !== undefined, "overflow details present");
 }
@@ -244,8 +244,8 @@ console.log("\n=== Test 11: Containment overflow ===");
 // ---- Test 12: Color normalization ----
 console.log("\n=== Test 12: Color normalization ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "heading-color",
@@ -263,8 +263,8 @@ console.log("\n=== Test 12: Color normalization ===");
 // ---- Test 12b: Font-family primary comparison ----
 console.log("\n=== Test 12b: Font-family primary comparison ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "heading-font",
@@ -279,11 +279,11 @@ console.log("\n=== Test 12b: Font-family primary comparison ===");
 }
 
 // ---- Test 13: freezeAnimations ----
-console.log("\n=== Test 13: freezeAnimations ===");
+console.log("\n=== Test 13: freeze_animations ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
-    freezeAnimations: true,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
+    freeze_animations: true,
     elements: [
       {
         name: "animated",
@@ -299,8 +299,8 @@ console.log("\n=== Test 13: freezeAnimations ===");
 // ---- Test 14: Multiple selectors matching ----
 console.log("\n=== Test 14: Multiple matching elements ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [
       {
         name: "children",
@@ -309,14 +309,14 @@ console.log("\n=== Test 14: Multiple matching elements ===");
       },
     ],
   }));
-  assert(result.elements[0].matchCount > 1, `matchCount reports ${result.elements[0].matchCount} elements`);
+  assert(result.elements[0].match_count > 1, `match_count reports ${result.elements[0].match_count} elements`);
 }
 
 // ---- Test 15: Malformed selector in layout gap ----
 console.log("\n=== Test 15: Malformed selector in layout gap ===");
 {
-  const result = parseResult(await designCompareTool({
-    url: testHtml,
+  const result = parseResult(await designAuditTool({
+    actual: { url: testHtml },
     elements: [],
     layout: {
       gaps: [

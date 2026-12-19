@@ -1,6 +1,5 @@
 import type { BrowserContext, Page } from "playwright";
 import type { ServerConfig } from "../config.js";
-import type { BrowserSession, LaunchOptions } from "../utils/browser.js";
 import type { AnyAction, ActionStopResult } from "../utils/actions.js";
 import type { SessionInfo } from "../core/sessions.js";
 
@@ -16,13 +15,6 @@ export interface ToolContent {
 export interface ToolResponse {
   content: ToolContent[];
   isError?: boolean;
-  /**
-   * Optional in-band warnings surfaced to the caller without changing the
-   * primary content stream. Plugins use this to nudge agents toward better
-   * usage patterns (e.g. wp-gutenberg flags ephemeral runs when persistent
-   * sessions are open) without breaking response parsers.
-   */
-  _warnings?: string[];
   /**
    * One-line summary of the result, returned after the file path when the
    * caller passes `result_path`. Never sent otherwise.
@@ -80,22 +72,12 @@ export type SessionHook = (
 // Core utilities exposed to plugins via PluginContext
 // ---------------------------------------------------------------------------
 
+/**
+ * Helpers a plugin gets in its context. Page tools get their page from
+ * utils/target.ts (withTarget / acquireTarget) instead, so every tool shares
+ * the same one-shot and session handling.
+ */
 export interface CoreUtils {
-  launchSession(opts: LaunchOptions & {
-    storageState?: object;
-    sessionHooks?: SessionHook[];
-    toolName?: string;
-  }): Promise<BrowserSession>;
-  closeSession(session: BrowserSession): Promise<void>;
-  /**
-   * Look up the active page for a persistent session opened via the
-   * top-level `open_session` tool. Plugins use this to opt into the
-   * sessionManager-owned lifecycle when a caller passes session_id, rather
-   * than spinning a per-call ephemeral browser via launchSession. Throws if
-   * the session isn't found or has been closed. Touches the session so its
-   * idle TTL doesn't expire mid-call.
-   */
-  getSessionPage(session_id: string, tab_id?: string): Page;
   /** List currently-open persistent sessions (sessionManager-owned). */
   listSessions(): SessionInfo[];
   navigateTo(page: Page, url: string, waitForNetworkIdle?: boolean): Promise<void | { url: string; status: number | null; diagnostic: unknown }>;
@@ -165,7 +147,7 @@ export interface ScreenshotPlugin {
    * When false, tools registered through ctx.registerTool() keep their
    * declared names instead of being namespaced by plugin name. Used by
    * the built-in `dev` plugin to preserve short, well-known tool names
-   * (evaluate_script, console_capture, …) without the `dev_` prefix.
+   * (evaluate_script, page_log, …) without the `dev_` prefix.
    * Default: true.
    */
   prefixTools?: boolean;

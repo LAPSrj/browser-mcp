@@ -11,8 +11,9 @@
  *     a full url outside every site fails.
  *  4. Write guard: savePost refuses on a WP_REQUIRE_ALLOW_WRITE site without
  *     allow_write, before touching the editor; other sites save.
- *  5. wp-gutenberg tools: refuse before launching a browser; skip the check
+ *  5. wp-gutenberg tools: refuse before opening a browser; skip the check
  *     when the call doesn't save; reject an unknown site name.
+ *     A use mode applies to open_session too, not only to one-shot browsers.
  *
  * Run after `npm run build` (or `npx tsc`).
  */
@@ -28,7 +29,8 @@ const { loadWpSiteConfigs } = await dist("plugins/wp/config.js");
 const { WpSites, createWpSite } = await dist("plugins/wp/sites.js");
 const { PluginRegistry } = await dist("plugins/registry.js");
 const { resolveModes } = await dist("utils/resolve-modes.js");
-const { launchSession, closeSession, toolContextStorage, createToolContext } = await dist("utils/browser.js");
+const { toolContextStorage, createToolContext } = await dist("utils/browser.js");
+const { sessionManager } = await dist("core/sessions.js");
 const { savePost } = await dist("plugins/wp-gutenberg/utils/wp-data.js");
 const wpPlugin = (await dist("plugins/wp/index.js")).default;
 const gutenbergPlugin = (await dist("plugins/wp-gutenberg/index.js")).default;
@@ -51,7 +53,7 @@ async function rejectsWith(promise, re) {
 // --- Mock WordPress: a login form that sets `wordpress_logged_in_<label>` ---
 function startWp(label, password) {
   const cookie = `wordpress_logged_in_${label}`;
-  const state = { logins: 0 };
+  const state = { logins: 0, editorVisits: 0 };
   const form = (error) => `<!doctype html><html><body>
     ${error ? `<div id="login_error">${error}</div>` : ""}
     <form id="loginform" action="/wp-login.php" method="post">
@@ -75,6 +77,11 @@ function startWp(label, password) {
       return;
     }
     if (url.pathname === "/wp-login.php") return html(form());
+    // A classic-editor screen: wp-gutenberg tools stop there with a quick error.
+    if (url.pathname === "/wp-admin/post.php") {
+      state.editorVisits++;
+      return html('<!doctype html><html><body><form id="post"></form></body></html>');
+    }
     return html("<!doctype html><html><body>Dashboard</body></html>");
   });
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, state, cookie })));
@@ -148,14 +155,7 @@ try {
     WP_URL_PROD: PROD_URL, WP_USERNAME_PROD: "admin", WP_PASSWORD_PROD: "p,a,s,s",
     WP_REQUIRE_ALLOW_WRITE_PROD: "1",
   });
-  const launches = { count: 0 };
-  const stubPage = { url: () => "about:blank", goto: async () => { throw new Error("stub goto"); } };
-  const core = {
-    launchSession: async () => { launches.count++; return { page: stubPage }; },
-    closeSession: async () => {},
-    getSessionPage: () => stubPage,
-    listSessions: () => [],
-  };
+  const core = {};
   const registry = new PluginRegistry();
   await registry.load(wpPlugin, {}, core);
   await registry.load(gutenbergPlugin, {}, core);
@@ -168,14 +168,14 @@ try {
       "modes registered per site",
       registry.listModes().map((m) => m.name).join(),
     );
-    const cookiesFor = async (use, url) => {
+    const cookiesFor = async (use, url, oneShot = true) => {
       const ctx = createToolContext(resolveModes(use, registry), url);
       return toolContextStorage.run(ctx, async () => {
-        const session = await launchSession({ browser: "chromium", toolName: "test" });
+        const info = await sessionManager.open({ one_shot: oneShot, tool_name: "test" });
         try {
-          return (await session.context.cookies()).map((c) => c.name).sort().join();
+          return (await sessionManager.getPage(info.session_id).context().cookies()).map((c) => c.name).sort().join();
         } finally {
-          await closeSession(session);
+          await sessionManager.close(info.session_id);
         }
       });
     };
@@ -185,6 +185,7 @@ try {
     check(await cookiesFor("wordpress:prod", "/wp-admin/") === prod.cookie, "wordpress:prod (lowercase) → PROD");
     check(await rejectsWith(cookiesFor("wordpress", "https://example.com/"), /isn't under any configured WordPress site/) === true, "url outside every site → error");
     check(local.state.logins === 1 && prod.state.logins === 1, "each site logged in once, then cached", JSON.stringify([local.state, prod.state]));
+    check(await cookiesFor("wordpress:PROD", undefined, false) === prod.cookie, "open_session with use: wordpress:PROD has PROD's login");
   }
 
   console.log("\n=== 4. savePost write guard ===");
@@ -213,7 +214,8 @@ try {
   console.log("\n=== 5. wp-gutenberg tools ===");
   {
     const tool = (name) => registry.getTools().find((t) => t.name === `wp-gutenberg_${name}`).handler;
-    launches.count = 0;
+    const visits = () => local.state.editorVisits + prod.state.editorVisits;
+    const before = visits();
     check(
       await rejectsWith(tool("publish")({ post_id: 1, site: "PROD" }), /requires allow_write: true to save or publish/) === true,
       "publish on PROD without allow_write refused",
@@ -222,25 +224,29 @@ try {
       await rejectsWith(tool("clear_blocks")({ post_id: 1, site: "prod" }), /requires allow_write/) === true,
       "clear_blocks on prod refused",
     );
-    check(launches.count === 0, "refused before launching a browser");
+    check(visits() === before, "refused before opening a browser");
     check(
-      await rejectsWith(tool("clear_blocks")({ post_id: 1, site: "PROD", skip_save: true }), /stub goto/) === true,
+      await rejectsWith(tool("clear_blocks")({ post_id: 1, site: "PROD", skip_save: true }), /Classic Editor/) === true,
       "clear_blocks with skip_save passes the check",
     );
+    check(prod.state.editorVisits === 1, "…and reached PROD's editor", JSON.stringify(prod.state));
     check(
-      await rejectsWith(tool("publish")({ post_id: 1, site: "PROD", allow_write: true }), /stub goto/) === true,
+      await rejectsWith(tool("publish")({ post_id: 1, site: "PROD", allow_write: true }), /Classic Editor/) === true,
       "publish with allow_write passes the check",
     );
     check(
-      await rejectsWith(tool("publish")({ post_id: 1 }), /stub goto/) === true,
+      await rejectsWith(tool("publish")({ post_id: 1 }), /Classic Editor/) === true,
       "publish with no site uses LOCAL, which allows writes",
     );
+    check(local.state.editorVisits === 1, "…and reached LOCAL's editor", JSON.stringify(local.state));
+    check(sessionManager.list().length === 0, "the one-shot browsers closed");
     check(
       await rejectsWith(tool("get_blocks")({ post_id: 1, site: "staging" }), /Unknown WordPress site "staging"/) === true,
       "unknown site name refused",
     );
   }
 } finally {
+  await sessionManager.closeAll("test").catch(() => {});
   local.server.close();
   prod.server.close();
 }
