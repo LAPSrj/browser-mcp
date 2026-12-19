@@ -1,7 +1,9 @@
 import type { Locator, Page } from "playwright";
+import { aimInVisiblePart, pointAtPosition } from "./visible-part.js";
 import {
   between,
   dragLikeAPerson,
+  type DragTarget,
   isHuman,
   pasteLikeAPerson,
   pressLikeAPerson,
@@ -283,8 +285,28 @@ export async function scrollPage(page: Page, to: { top?: boolean; bottom?: boole
   return { x: end.x - start.x, y: end.y - start.y };
 }
 
-/** Drag one element onto another. Human: press, carry along a curved path, release. */
-export async function drag(from: Locator, to: Locator, timeout?: number): Promise<void> {
-  if (isHuman(from.page())) await dragLikeAPerson(from, to, timeout);
-  else await from.dragTo(to, { timeout });
+/** Drag an element onto another, a point inside one, or by an offset. Human: press, carry along a path, release. */
+export async function drag(from: Locator, target: DragTarget, timeout?: number): Promise<void> {
+  const page = from.page();
+  if (isHuman(page)) return dragLikeAPerson(from, target, timeout);
+  const grab = await aimInVisiblePart(from, timeout);
+  if ("to" in target) {
+    const targetPosition = target.position ?? (await aimInVisiblePart(target.to, timeout));
+    return from.dragTo(target.to, { timeout, sourcePosition: grab, targetPosition });
+  }
+  await from.hover({ timeout, position: grab });
+  let x: number;
+  let y: number;
+  if (grab) {
+    ({ x, y } = await pointAtPosition(from, grab, timeout));
+  } else {
+    const box = await from.boundingBox({ timeout });
+    if (!box) throw new Error("the element has no box on the page (hidden or detached).");
+    x = box.x + box.width / 2;
+    y = box.y + box.height / 2;
+  }
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + target.by.x, y + target.by.y);
+  await page.mouse.up();
 }

@@ -10,6 +10,10 @@ import { saveFile, generateFilename } from "../../../utils/file.js";
 import { createPreviewBuffer } from "../../../utils/resize.js";
 import { findDiffClusters, type DiffCluster, type ElementHint } from "../../../utils/diff-clusters.js";
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
+import { captureElement } from "../../../utils/element-capture.js";
+import { formatDiagnostic } from "../../../utils/page-diagnostics.js";
+import { watchFonts, formatFontIssues, type FontIssues } from "../../../utils/settle-element.js";
+import { flattenPair, type FlattenReport } from "../../../utils/flatten-alpha.js";
 import type {
   DesignCompareElement,
   LayoutChecks,
@@ -33,6 +37,7 @@ export interface DesignAuditParams extends BrowserStackTarget {
   knownExclusions?: string[];
   diffMode?: "precise" | "design";
   diffThreshold?: number;
+  background?: string;
   actions?: AnyAction[];
   outputDir?: string;
   useBrowserStack?: boolean;
@@ -145,6 +150,10 @@ interface AuditResult {
     layoutFailed?: number;
     visualDiffScore: number;
     visualDiffMatch: boolean;
+    /** Font faces a page asked for and didn't load. The visual diff then compares a fallback font. */
+    fontsNotLoaded?: { live?: FontIssues; reference?: FontIssues };
+    /** Translucent pixels made opaque before the diff: `a` is the live capture, `b` the reference. */
+    transparency?: FlattenReport;
     explainedClusters: number;
     excludedClusters: number;
     unexplainedClusters: number;
@@ -278,7 +287,11 @@ export async function designAuditTool(params: DesignAuditParams) {
   });
 
   try {
-    await navigateTo(session.page, url);
+    const fonts = watchFonts(session.page);
+    const nav = await navigateTo(session.page, url);
+    if (nav.diagnostic?.type === "browser-error") {
+      return { content: [{ type: "text", text: formatDiagnostic(nav.diagnostic) }], isError: true };
+    }
 
     if (freezeAnimations) {
       await session.page.evaluate(() => {
@@ -295,6 +308,8 @@ export async function designAuditTool(params: DesignAuditParams) {
       if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
       assertionsMsg = formatAssertions(assertions);
     }
+
+    const liveFonts = await fonts.settle();
 
     // ==== PHASE 1: Design Compare (deterministic CSS checks) ====
 
@@ -375,10 +390,12 @@ export async function designAuditTool(params: DesignAuditParams) {
           for (const prop of fontProps) {
             if (propertyLists[i].includes(prop)) {
               const actualFamily = computed.getPropertyValue("font-family");
-              const fontSize = computed.getPropertyValue("font-size");
+              // Style and weight pick the face the element renders with; size and family alone test the regular face.
+              const face = `${computed.getPropertyValue("font-style")} ${computed.getPropertyValue("font-weight")} ${computed.getPropertyValue("font-size")}`;
+              const text = el.textContent?.trim() || " ";
               const families = actualFamily.split(",").map((f: string) => f.trim().replace(/^["']|["']$/g, ""));
               for (const family of families) {
-                const loaded = document.fonts.check(`${fontSize} "${family}"`);
+                const loaded = document.fonts.check(`${face} "${family}"`, text);
                 if (!loaded) {
                   fontChecks.push({ property: prop, font: family, loaded: false });
                 }
@@ -633,6 +650,23 @@ export async function designAuditTool(params: DesignAuditParams) {
       return { content, _summary: `Root selector not found: ${rootSelector}. No visual diff ran.` };
     }
 
+    const fontsNotLoaded: { live?: FontIssues; reference?: FontIssues } = {};
+    if (liveFonts) fontsNotLoaded.live = liveFonts;
+    const noVisualDiff = (error: string) => {
+      const content: Array<{ type: string; text: string }> = [];
+      if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
+      if (assertionsMsg) content.push({ type: "text", text: assertionsMsg });
+      content.push({ type: "text", text: JSON.stringify({
+        error,
+        ...(fontsNotLoaded.live || fontsNotLoaded.reference ? { fontsNotLoaded } : {}),
+        designCompare: { elements: elementResults, layout: layoutResult },
+      }, null, 2) });
+      return { content, _summary: `${error} No visual diff ran.` };
+    };
+
+    // A screenshot waits for pending fonts and would only time out.
+    if (liveFonts?.pending.length) return noVisualDiff(formatFontIssues(liveFonts, "The page"));
+
     // Gather exclusion bounding boxes BEFORE screenshot (same coordinate space as rootBbox)
     let exclusionBboxes: Array<{ selector: string; bbox: BoundingBox }> = [];
     if (knownExclusions.length > 0) {
@@ -678,10 +712,7 @@ export async function designAuditTool(params: DesignAuditParams) {
       hiddenArea = hiddenPixels;
     }
 
-    const rootElement = await session.page.$(rootSelector);
-    const screenshotBuffer = rootElement
-      ? await rootElement.screenshot({ type: "png" })
-      : await session.page.screenshot({ type: "png", clip: rootBbox });
+    const { png: screenshotBuffer } = await captureElement(session.page.locator(rootSelector).first());
 
     let refBuffer: Buffer;
     if (referenceUrl) {
@@ -691,7 +722,11 @@ export async function designAuditTool(params: DesignAuditParams) {
         useBrowserStack: false,
       });
       try {
-        await navigateTo(refSession.page, referenceUrl);
+        const refFonts = watchFonts(refSession.page);
+        const refNav = await navigateTo(refSession.page, referenceUrl);
+        if (refNav.diagnostic?.type === "browser-error") {
+          return noVisualDiff(`The reference page didn't load. ${refNav.diagnostic.message}`);
+        }
         if (freezeAnimations) {
           await refSession.page.evaluate(() => {
             const style = document.createElement("style");
@@ -699,6 +734,9 @@ export async function designAuditTool(params: DesignAuditParams) {
             document.head.appendChild(style);
           });
         }
+        const referenceFonts = await refFonts.settle();
+        if (referenceFonts) fontsNotLoaded.reference = referenceFonts;
+        if (referenceFonts?.pending.length) return noVisualDiff(formatFontIssues(referenceFonts, "The reference page"));
         refBuffer = Buffer.from(await refSession.page.screenshot({ type: "png", fullPage: true }));
       } finally {
         await closeSession(refSession);
@@ -742,6 +780,8 @@ export async function designAuditTool(params: DesignAuditParams) {
       imgA = cropPng(liveImg, w, h);
       imgB = cropPng(refImg, w, h);
     }
+
+    const transparency = flattenPair(imgA, imgB, params.background);
 
     const { width: diffW, height: diffH } = imgA;
     const diffPng = new PNG({ width: diffW, height: diffH });
@@ -922,6 +962,8 @@ export async function designAuditTool(params: DesignAuditParams) {
         ...(layoutChecks > 0 ? { layoutChecks, layoutPassed, layoutFailed } : {}),
         visualDiffScore: visualScore,
         visualDiffMatch: diffPercentage <= 5,
+        ...(fontsNotLoaded.live || fontsNotLoaded.reference ? { fontsNotLoaded } : {}),
+        ...(transparency.a.pixels > 0 || transparency.b.pixels > 0 ? { transparency } : {}),
         explainedClusters,
         excludedClusters,
         unexplainedClusters,
@@ -977,6 +1019,13 @@ function summarizeAudit(
   if (s.dimensionMismatch) {
     const { live, ref } = s.dimensionMismatch;
     parts.push(`size mismatch: live ${live.width}x${live.height}, reference ${ref.width}x${ref.height}`);
+  }
+  if (s.fontsNotLoaded?.live) parts.push(`fonts not loaded on the page: ${s.fontsNotLoaded.live.failed.length}`);
+  if (s.fontsNotLoaded?.reference) parts.push(`fonts not loaded on the reference page: ${s.fontsNotLoaded.reference.failed.length}`);
+  if (s.transparency) {
+    const backdrop = s.transparency.background ?? "the other image's pixels";
+    if (s.transparency.b.pixels > 0) parts.push(`reference had ${s.transparency.b.pixels} translucent pixels, compared over ${backdrop}`);
+    if (s.transparency.a.pixels > 0) parts.push(`live capture had ${s.transparency.a.pixels} translucent pixels, compared over ${backdrop}`);
   }
   parts.push(`diff image ${result.visualDiff.diffImagePath}`);
   if (actionStopMsg) parts.push("actions stopped early (details in the file)");

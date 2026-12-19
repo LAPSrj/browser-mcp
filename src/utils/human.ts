@@ -1,4 +1,5 @@
 import type { Locator, Page } from "playwright";
+import { aimInVisiblePart, pointAtPosition } from "./visible-part.js";
 
 // open_session human_behavior: input that looks like a person's to bot checks
 // (Cloudflare Turnstile and the like). The mouse moves along curves with
@@ -42,12 +43,25 @@ async function mouseAt(page: Page): Promise<{ x: number; y: number }> {
   return at;
 }
 
-type Point = { x: number; y: number };
+export type Point = { x: number; y: number };
 const pick = <T>(items: T[]): T => items[Math.floor(Math.random() * items.length)];
+
+type PathShape = (from: Point, to: Point, n: Point, dist: number) => (t: number) => Point;
+
+// Almost straight, with a slight hand tremor.
+const ALMOST_STRAIGHT: PathShape = (from, to, n, dist) => {
+  const b = between(0, 0.05) * dist * pick([-1, 1]);
+  const amp = between(0.5, 2);
+  const waves = between(1, 3);
+  return (t) => {
+    const w = b * Math.sin(Math.PI * t) + amp * Math.sin(2 * Math.PI * waves * t);
+    return { x: from.x + (to.x - from.x) * t + n.x * w, y: from.y + (to.y - from.y) * t + n.y * w };
+  };
+};
 
 // Path shapes, picked at random for each move. Each maps t in [0, 1] to a
 // point between `from` and `to`; `n` is the unit normal to the straight line.
-const PATHS: Array<(from: Point, to: Point, n: Point, dist: number) => (t: number) => Point> = [
+const PATHS: PathShape[] = [
   // One arc to a side.
   (from, to, n, dist) => {
     const b = between(0.08, 0.3) * dist * pick([-1, 1]);
@@ -64,16 +78,7 @@ const PATHS: Array<(from: Point, to: Point, n: Point, dist: number) => (t: numbe
     const c2 = { x: from.x + (to.x - from.x) * 0.7 - n.x * b, y: from.y + (to.y - from.y) * 0.7 - n.y * b };
     return (t) => cubic(from, c1, c2, to, t);
   },
-  // Almost straight, with a slight hand tremor.
-  (from, to, n, dist) => {
-    const b = between(0, 0.05) * dist * pick([-1, 1]);
-    const amp = between(0.5, 2);
-    const waves = between(1, 3);
-    return (t) => {
-      const w = b * Math.sin(Math.PI * t) + amp * Math.sin(2 * Math.PI * waves * t);
-      return { x: from.x + (to.x - from.x) * t + n.x * w, y: from.y + (to.y - from.y) * t + n.y * w };
-    };
-  },
+  ALMOST_STRAIGHT,
   // A lopsided arc, its widest point early or late.
   (from, to, n, dist) => {
     const b = between(0.1, 0.25) * dist * pick([-1, 1]);
@@ -103,14 +108,14 @@ const SPEEDS: Array<(s: number) => number> = [
  * One movement along a random path and speed, lasting `ms`, one whole-pixel
  * mousemove every 6-14 ms. `dragging` adds the wobble of a hand holding the
  * button down (a drifting offset of up to about 4 px) and sometimes a short
- * hesitation partway.
+ * hesitation partway. `straight` always takes the almost-straight shape.
  */
-async function sweep(page: Page, from: Point, to: Point, ms: number, dragging = false): Promise<void> {
+async function sweep(page: Page, from: Point, to: Point, ms: number, dragging = false, straight = false): Promise<void> {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
   const n = dist ? { x: -dy / dist, y: dx / dist } : { x: 0, y: 0 };
-  const path = pick(PATHS)(from, to, n, dist);
+  const path = (straight ? ALMOST_STRAIGHT : pick(PATHS))(from, to, n, dist);
   const speed = pick(SPEEDS);
   const steps = Math.min(60, Math.max(4, Math.round(ms / 10)));
   const pauseAt = dragging && Math.random() < 0.35 ? Math.floor(steps * between(0.3, 0.7)) : -1;
@@ -147,9 +152,15 @@ async function tremble(page: Page, at: Point, ms: number): Promise<void> {
  * small targets (Fitts's law), and on longer moves sometimes overshooting
  * and correcting. Playwright's own move jumps straight there in one event.
  * `targetWidth` is the element's width in px. `dragging` (the button is
- * held) moves 20-50% slower and wobbles (see sweep).
+ * held) moves 20-50% slower and wobbles (see sweep). `straight` keeps the
+ * path close to the line, as when sliding a handle along a track.
  */
-export async function moveMouseLikeAPerson(page: Page, x: number, y: number, targetWidth = 40, dragging = false): Promise<void> {
+export async function moveMouseLikeAPerson(
+  page: Page,
+  x: number,
+  y: number,
+  { targetWidth = 40, dragging = false, straight = false }: { targetWidth?: number; dragging?: boolean; straight?: boolean } = {},
+): Promise<void> {
   const from = lastMouse.get(page) ?? {
     x: Math.max(0, Math.round(x + between(-300, 300))),
     y: Math.max(0, Math.round(y + between(-200, 200))),
@@ -161,29 +172,38 @@ export async function moveMouseLikeAPerson(page: Page, x: number, y: number, tar
   if (dist > 150 && Math.random() < 0.3) {
     // Overshoot by 3-8% of the distance, a little off the line, then correct.
     const over = between(0.03, 0.08);
+    const off = straight ? 2 : 6;
     const past = {
-      x: Math.round(x + (x - from.x) * over + between(-6, 6)),
-      y: Math.round(y + (y - from.y) * over + between(-6, 6)),
+      x: Math.round(x + (x - from.x) * over + between(-off, off)),
+      y: Math.round(y + (y - from.y) * over + between(-off, off)),
     };
-    await sweep(page, from, past, ms * 0.85, dragging);
+    await sweep(page, from, past, ms * 0.85, dragging, straight);
     await sleep(between(30, 90));
-    await sweep(page, past, to, between(80, 160), dragging);
+    await sweep(page, past, to, between(80, 160), dragging, straight);
   } else {
-    await sweep(page, from, to, ms, dragging);
+    await sweep(page, from, to, ms, dragging, straight);
   }
   lastMouse.set(page, to);
 }
 
-/** A random whole-pixel point in the middle of the element, or `position` from its top-left. */
-async function pointIn(locator: Locator, timeout: number | undefined, position?: { x: number; y: number }) {
+/** A random whole-pixel point in the middle of the element, or `position` from its padding-box top-left. */
+async function pointIn(locator: Locator, timeout: number | undefined, position?: Point) {
+  if (position) {
+    const at = await pointAtPosition(locator, position, timeout);
+    return { x: Math.round(at.x), y: Math.round(at.y), width: at.width };
+  }
   const box = await locator.boundingBox({ timeout });
   if (!box) throw new Error("the element has no box on the page (hidden or detached).");
   return {
-    x: Math.round(box.x + (position ? position.x : box.width * between(0.3, 0.7))),
-    y: Math.round(box.y + (position ? position.y : box.height * between(0.3, 0.7))),
+    x: Math.round(box.x + box.width * between(0.3, 0.7)),
+    y: Math.round(box.y + box.height * between(0.3, 0.7)),
     width: box.width,
   };
 }
+
+/** `position` if given, else a random point in the middle of the part no ancestor clips (undefined when none does). */
+const aimLikeAPerson = (locator: Locator, timeout: number | undefined, position?: Point) =>
+  position ? Promise.resolve(position) : aimInVisiblePart(locator, timeout, () => between(0.3, 0.7));
 
 /**
  * Scroll with the mouse wheel, a few notches at a time, until the element is
@@ -218,7 +238,7 @@ export async function scrollIntoViewLikeAPerson(locator: Locator, timeout?: numb
 /**
  * Click or hover the way a person would: wheel the element into view,
  * Playwright's actionability checks (a trial run that doesn't act), a curved
- * mouse path to a random point in the middle of the element (or `position`),
+ * mouse path to a random point in the middle of the element's visible part (or `position`),
  * and a press held for clickHoldMs(opts.delay) for each click.
  */
 export async function pointerLikeAPerson(
@@ -227,14 +247,15 @@ export async function pointerLikeAPerson(
   opts: { timeout?: number; force?: boolean } & Record<string, unknown>,
   timeout: number | undefined,
 ): Promise<void> {
+  if (!opts.force) await scrollIntoViewLikeAPerson(locator, timeout);
+  const position = await aimLikeAPerson(locator, timeout, opts.position as Point | undefined);
   if (!opts.force) {
-    await scrollIntoViewLikeAPerson(locator, timeout);
-    if (kind === "click") await locator.click({ ...opts, timeout, trial: true });
-    else await locator.hover({ ...opts, timeout, trial: true });
+    if (kind === "click") await locator.click({ ...opts, position, timeout, trial: true });
+    else await locator.hover({ ...opts, position, timeout, trial: true });
   }
   const page = locator.page();
-  const { x, y, width } = await pointIn(locator, timeout, opts.position as { x: number; y: number } | undefined);
-  await moveMouseLikeAPerson(page, x, y, width);
+  const { x, y, width } = await pointIn(locator, timeout, position);
+  await moveMouseLikeAPerson(page, x, y, { targetWidth: width });
   if (kind === "hover") return;
   const button = (opts.button as "left" | "right" | "middle" | undefined) ?? "left";
   const clickCount = (opts.clickCount as number | undefined) ?? 1;
@@ -248,22 +269,40 @@ export async function pointerLikeAPerson(
 }
 
 /**
- * Drag from one element to another: press, shift a pixel or two while
- * gripping, carry the pointer slower than a plain move with a wobble and
- * sometimes a hesitation, settle over the target, and release on the point aimed at.
+ * Where a drag releases: on an element (near its middle, or at `position`
+ * from its top-left), or `by` px from the point where the drag grabbed.
  */
-export async function dragLikeAPerson(from: Locator, to: Locator, timeout?: number): Promise<void> {
+export type DragTarget = { to: Locator; position?: Point } | { by: Point };
+
+/**
+ * Drag an element: press, shift a pixel or two while gripping, carry the
+ * pointer slower than a plain move with a wobble and sometimes a hesitation,
+ * settle over the target, and release on the point aimed at. A drag within
+ * about 6 degrees of horizontal or vertical takes the almost-straight path.
+ */
+export async function dragLikeAPerson(from: Locator, target: DragTarget, timeout?: number): Promise<void> {
   const page = from.page();
   await scrollIntoViewLikeAPerson(from, timeout);
-  await from.hover({ timeout, trial: true });
-  const start = await pointIn(from, timeout);
-  await moveMouseLikeAPerson(page, start.x, start.y, start.width);
+  const grab = await aimLikeAPerson(from, timeout);
+  await from.hover({ timeout, trial: true, position: grab });
+  const start = await pointIn(from, timeout, grab);
+  await moveMouseLikeAPerson(page, start.x, start.y, { targetWidth: start.width });
   await sleep(between(40, 150));
   await page.mouse.down();
   await tremble(page, start, between(120, 250));
-  await to.hover({ timeout, trial: true });
-  const end = await pointIn(to, timeout);
-  await moveMouseLikeAPerson(page, end.x, end.y, end.width, true);
+  let end: { x: number; y: number; width: number };
+  if ("by" in target) {
+    // An offset drop needs pixel precision, so aim as at a target 10 px wide.
+    end = { x: Math.round(start.x + target.by.x), y: Math.round(start.y + target.by.y), width: 10 };
+  } else {
+    const drop = await aimLikeAPerson(target.to, timeout, target.position);
+    await target.to.hover({ timeout, trial: true, position: drop });
+    end = await pointIn(target.to, timeout, drop);
+  }
+  const dx = Math.abs(end.x - start.x);
+  const dy = Math.abs(end.y - start.y);
+  const straight = Math.min(dx, dy) <= 0.1 * Math.max(dx, dy);
+  await moveMouseLikeAPerson(page, end.x, end.y, { targetWidth: end.width, dragging: true, straight });
   await tremble(page, end, between(80, 200));
   await page.mouse.up();
 }

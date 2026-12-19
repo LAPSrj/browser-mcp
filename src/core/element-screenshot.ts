@@ -6,6 +6,7 @@ import { navigateTo } from "../utils/navigate.js";
 import { formatDiagnostic } from "../utils/page-diagnostics.js";
 import { saveFile, generateFilename } from "../utils/file.js";
 import { settleElementForCapture, formatSettleWarning } from "../utils/settle-element.js";
+import { captureElement } from "../utils/element-capture.js";
 
 export interface ElementScreenshotParams extends BrowserStackTarget {
   url: string;
@@ -59,7 +60,7 @@ export async function elementScreenshotTool(params: ElementScreenshotParams) {
     await element.waitFor({ state: "visible", timeout: 10000 });
 
     const settle = await settleElementForCapture(element);
-    const screenshotBuffer = await element.screenshot({ type: "png" });
+    const { png: screenshotBuffer } = await captureElement(element);
 
     const filename = generateFilename({
       prefix: "element",

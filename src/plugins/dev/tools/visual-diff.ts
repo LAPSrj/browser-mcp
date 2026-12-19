@@ -5,6 +5,7 @@ import { PNG } from "pngjs";
 import { saveFile, generateFilename } from "../../../utils/file.js";
 import { createPreviewBuffer } from "../../../utils/resize.js";
 import { findDiffClusters, formatClusters } from "../../../utils/diff-clusters.js";
+import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 
 export type CompareMode = "precise" | "design";
 
@@ -21,6 +22,7 @@ export interface VisualDiffParams {
   threshold?: number;
   crop?: boolean;
   maxDiffPercent?: number;
+  background?: string;
 }
 
 function cropPng(src: PNG, w: number, h: number): PNG {
@@ -71,6 +73,8 @@ export async function visualDiffTool(params: VisualDiffParams) {
     imgB = cropPng(rawB, w, h);
   }
 
+  const transparency = flattenPair(imgA, imgB, params.background);
+
   const { width, height } = imgA;
   const diff = new PNG({ width, height });
 
@@ -108,6 +112,7 @@ export async function visualDiffTool(params: VisualDiffParams) {
           `  Threshold: ${threshold}`,
           `  Max diff: ${maxDiffPercent}%`,
           ...(crop ? [`  Cropped: yes`] : []),
+          ...describeTransparency(transparency, "imageA", "imageB"),
           ...formatClusters(clusters),
           `  Diff image saved: ${filePath}`,
           `  Diff preview (small): ${previewPath}`,

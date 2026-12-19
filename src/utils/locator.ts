@@ -1,5 +1,6 @@
 import type { Page, Frame, Locator, FrameLocator } from "playwright";
-import { isHuman, pointerLikeAPerson, sleep } from "./human.js";
+import { isHuman, pointerLikeAPerson, sleep, type Point } from "./human.js";
+import { aimInVisiblePart, pointAtPosition } from "./visible-part.js";
 
 // Frame-pierce delimiter for cross-frame selectors. Whitespace-padded `>>>`
 // chains `frameLocator()` calls; the final segment becomes a `locator()`
@@ -78,11 +79,16 @@ const COVERED_GIVE_UP_MS = 5000;
  */
 async function clickAndHold(locator: Locator, opts: Record<string, unknown>, timeout: number | undefined): Promise<void> {
   await locator.click({ ...opts, timeout, trial: true });
-  const box = await locator.boundingBox({ timeout });
-  if (!box) throw new Error("the element has no box on the page (hidden or detached).");
-  const position = opts.position as { x: number; y: number } | undefined;
+  const position = opts.position as Point | undefined;
   const page = locator.page();
-  await page.mouse.move(box.x + (position ? position.x : box.width / 2), box.y + (position ? position.y : box.height / 2));
+  if (position) {
+    const at = await pointAtPosition(locator, position, timeout);
+    await page.mouse.move(at.x, at.y);
+  } else {
+    const box = await locator.boundingBox({ timeout });
+    if (!box) throw new Error("the element has no box on the page (hidden or detached).");
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  }
   const button = (opts.button as "left" | "right" | "middle" | undefined) ?? "left";
   const clickCount = (opts.clickCount as number | undefined) ?? 1;
   for (let i = 1; i <= clickCount; i++) {
@@ -107,14 +113,12 @@ export async function pointerActionFailingFastWhenCovered(
   selector: string,
   opts: { timeout?: number; force?: boolean } & Record<string, unknown>,
 ): Promise<void> {
-  const act = (timeout: number | undefined) =>
-    isHuman(locator.page())
-      ? pointerLikeAPerson(locator, kind, opts, timeout)
-      : kind === "hover"
-        ? locator.hover({ ...opts, timeout })
-        : opts.delay
-          ? clickAndHold(locator, opts, timeout)
-          : locator.click({ ...opts, timeout });
+  const act = async (timeout: number | undefined) => {
+    if (isHuman(locator.page())) return pointerLikeAPerson(locator, kind, opts, timeout);
+    const aimed = opts.position ? opts : { ...opts, position: await aimInVisiblePart(locator, timeout) };
+    if (kind === "hover") return locator.hover({ ...aimed, timeout });
+    return opts.delay ? clickAndHold(locator, aimed, timeout) : locator.click({ ...aimed, timeout });
+  };
 
   if (opts.force || (opts.timeout !== undefined && opts.timeout <= COVERED_GIVE_UP_MS)) {
     await act(opts.timeout);
@@ -135,6 +139,7 @@ export async function pointerActionFailingFastWhenCovered(
         `${kind} on ${selector} didn't happen: ${cover} covers it and intercepts pointer events ` +
           `(still covered after ${COVERED_GIVE_UP_MS / 1000} s). Close or wait out the covering element ` +
           `(e.g. wait_for_selector with state "hidden"), or run hit_test to see what is on top. ` +
+          `If it covers only part of the element, position aims at a point it doesn't cover. ` +
           `force:true skips the check, but a real user couldn't ${kind} it.` +
           (/<iframe\b/i.test(cover)
             ? " The cover is an iframe, so the control you want is probably inside it: list_interactive_elements " +

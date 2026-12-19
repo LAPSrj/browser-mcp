@@ -11,9 +11,11 @@ import { createPreviewBuffer } from "../../../utils/resize.js";
 import { collectMaskRegions, applyMask, computeMaskCoverage, type IgnoreElement, type MaskRegion } from "../../../utils/mask.js";
 import { findDiffClusters, formatClusters, formatClustersCompact } from "../../../utils/diff-clusters.js";
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
+import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 import type { CompareMode } from "./visual-diff.js";
 
 export interface CompareScreenshotParams extends BrowserStackTarget {
+  background?: string;
   url: string;
   referenceImage: string;
   browser?: string;
@@ -148,6 +150,12 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
       return { content };
     }
 
+    const transparencyLines = describeTransparency(
+      flattenPair(refImg, pageImg, params.background),
+      "the reference",
+      "the screenshot",
+    );
+
     const clipX = startX ?? 0;
     const clipY = startY ?? 0;
     const maskCoverage = maskRegions.length > 0
@@ -217,6 +225,7 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
           ...(maskRegions.length > 0
             ? [`  Mask: ${maskRegions.length} region${maskRegions.length === 1 ? "" : "s"}, ${maskCoverage.toFixed(1)}% coverage`]
             : []),
+          ...transparencyLines,
           ...formatClustersCompact(clusters, clipX, clipY),
           `  Diff: ${diffPath}`,
           `  Actual: ${screenshotPath}`,
@@ -237,6 +246,7 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
           ...maskRegions
             .filter((r) => r.reason)
             .map((r) => `    - [${r.mode}] x=${Math.floor(r.x)} y=${Math.floor(r.y)} w=${Math.ceil(r.width)} h=${Math.ceil(r.height)} — ${r.reason}`),
+          ...transparencyLines,
           ...formatClusters(clusters, clipX, clipY, clusterAnnotations),
           `  Reference: ${referenceImage}`,
           `  Screenshot saved: ${screenshotPath}`,

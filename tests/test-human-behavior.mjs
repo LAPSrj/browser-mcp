@@ -19,9 +19,12 @@
 //    by y uses the wheel and reports the distance moved.
 // 5. drag presses, shifts a pixel or two around the press point, moves along
 //    a path, settles around the release point and releases over the target.
+//    drag by releases at that offset from the press, along a nearly straight
+//    line; to_position releases on that point of the target; the parameter
+//    combinations are checked.
 // 6. A regular session defaults to off: Playwright's one mousemove and fill().
 //    hold_ms holds for exactly that long, even past the 5 s covered-element
-//    give-up, and clicks once.
+//    give-up, and clicks once. drag by and to_position release on the exact point.
 // 7. On Windows/WSL with a Chromium-family browser, attach_cdp defaults to on,
 //    and a long paste doesn't bring in the OS clipboard.
 import path from "node:path";
@@ -67,13 +70,14 @@ const SETUP = `
     '<input id="agree" type="checkbox" style="${abs(40, 240, 20, 20)}">' +
     '<select id="color" style="${abs(40, 280, 120, 30)}"><option value="r">Red</option><option value="g">Green</option><option value="x" disabled>Gray</option><option value="b">Blue</option></select>' +
     '<input id="tm" type="time" style="${abs(40, 330, 120, 30)}">' +
-    '<div id="src" style="${abs(600, 40, 80, 80)};background:#cfc">src</div>' +
-    '<div id="dst" style="${abs(800, 40, 120, 120)};background:#ccf">dst</div>' +
+    '<div id="src" style="${abs(600, 40, 80, 80)};background:#cfc;user-select:none">src</div>' +
+    '<div id="dst" style="${abs(800, 40, 120, 120)};background:#ccf;user-select:none">dst</div>' +
+    '<div id="knob" style="${abs(600, 300, 30, 30)};background:#fcc;user-select:none">knob</div>' +
     '<button id="far" style="${abs(300, 3000, 160, 60)}">Far</button>' +
     '<div style="${abs(0, 4000, 10, 10)}"></div>';
   window.__ev = [];
   const id = (e) => (e.target && e.target.id) || (e.target && e.target.tagName) || '';
-  for (const t of ['mousemove', 'mouseover', 'mousedown', 'mouseup', 'click', 'dblclick'])
+  for (const t of ['mousemove', 'mouseover', 'mousedown', 'mouseup', 'click', 'dblclick', 'dragstart'])
     document.addEventListener(t, (e) => window.__ev.push({ t, x: e.clientX, y: e.clientY, ts: e.timeStamp, id: id(e) }), true);
   document.addEventListener('keydown', (e) => window.__ev.push({ t: 'keydown', key: e.key, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey, ts: e.timeStamp, id: id(e) }), true);
   addEventListener('wheel', (e) => window.__ev.push({ t: 'wheel', dy: e.deltaY, ts: e.timeStamp }), { capture: true, passive: true });
@@ -91,6 +95,12 @@ function clickShape(ev) {
     held: down >= 0 && up >= 0 ? ev[up].ts - ev[down].ts : null,
     clicks: ev.filter((e) => e.t === "click"),
   };
+}
+
+function dragShape(ev) {
+  const down = ev.findIndex((e) => e.t === "mousedown");
+  const up = ev.findIndex((e) => e.t === "mouseup");
+  return { down: ev[down], up: ev[up], moves: ev.slice(down + 1, up).filter((e) => e.t === "mousemove") };
 }
 
 async function openOn(args) {
@@ -134,6 +144,11 @@ try {
   const t0 = Date.now();
   const covered = await call("click", { session_id: sid, selector: "#under" });
   check(covered.isError && /covers it/.test(first(covered)) && Date.now() - t0 < 15000, "covered element fails fast", first(covered).slice(0, 200));
+
+  // The hover left the pointer on #btn and the covered click didn't move it,
+  // so move away; a click starting a few px from its point sends fewer moves.
+  await call("hover", { session_id: sid, selector: "#src" });
+  await evalValue(sid, EVENTS);
 
   await call("evaluate_script", { session_id: sid, script: "return 1", actions: [{ action: "click", selector: "#btn" }], waitForNetworkIdle: false });
   const act = clickShape(await evalValue(sid, EVENTS));
@@ -242,6 +257,27 @@ try {
   check(during.length >= 4 && during.slice(0, 2).every((e) => near(e, ev[down])), "it shifts a pixel or two around the press point first", during.slice(0, 3));
   check(during.slice(-2).every((e) => near(e, ev[up])), "and settles around the release point", during.slice(-3));
 
+  // Arc paths bend up to 30% of the distance (60 px here); the straight path
+  // bows up to 5% plus tremor, wobble and settling, under 20 px.
+  for (let i = 1; i <= 3; i++) {
+    const r = await call("drag", { session_id: sid, from_selector: "#knob", by: { x: 200, y: 0 } });
+    const raw = await evalValue(sid, EVENTS);
+    const d = dragShape(raw);
+    check(!r.isError && d.down?.id === "knob" && d.up && d.up.x === d.down.x + 200 && d.up.y === d.down.y,
+      `drag by ${i}: presses on the knob, releases 200 px right of the press`, { msg: first(r), ev: raw.filter((e) => e.t !== "mousemove") });
+    const off = Math.max(...d.moves.map((e) => Math.abs(e.y - d.down.y)));
+    check(d.moves.length >= 8 && off < 20, `drag by ${i}: moves along the line (max ${off} px off)`, d.moves.length);
+  }
+  await call("drag", { session_id: sid, from_selector: "#src", to_selector: "#dst", to_position: { x: 10, y: 10 } });
+  let d = dragShape(await evalValue(sid, EVENTS));
+  check(d.up && d.up.x === 810 && d.up.y === 50 && d.up.id === "dst", "drag to_position releases on that point of the target", d.up);
+  const neither = await call("drag", { session_id: sid, from_selector: "#knob" });
+  const both = await call("drag", { session_id: sid, from_selector: "#knob", to_selector: "#dst", by: { x: 5, y: 0 } });
+  const posOnly = await call("drag", { session_id: sid, from_selector: "#knob", by: { x: 5, y: 0 }, to_position: { x: 1, y: 1 } });
+  check(neither.isError && both.isError && /to_selector or by/.test(first(both)) && posOnly.isError && /needs to_selector/.test(first(posOnly)),
+    "drag needs exactly one of to_selector and by, and to_position needs to_selector", [first(neither), first(both), first(posOnly)]);
+  await evalValue(sid, EVENTS);
+
   console.log("6. regular session default");
   const plain = await openOn({});
   sessions.push(plain);
@@ -254,6 +290,12 @@ try {
   await call("type_text", { session_id: plain, selector: "#name", text: "Hi" });
   ev = await evalValue(plain, EVENTS);
   check((await value(plain, "#name")) === "Hi" && !ev.some((e) => e.t === "keydown"), "default off: type_text fills without key events");
+  await call("drag", { session_id: plain, from_selector: "#knob", by: { x: 137, y: 0 } });
+  d = dragShape(await evalValue(plain, EVENTS));
+  check(d.down?.x === 615 && d.down?.y === 315 && d.up?.x === 752 && d.up?.y === 315, "default off: drag by presses the knob's middle and releases 137 px right", { down: d.down, up: d.up });
+  await call("drag", { session_id: plain, from_selector: "#src", to_selector: "#dst", to_position: { x: 10, y: 10 } });
+  d = dragShape(await evalValue(plain, EVENTS));
+  check(d.up?.x === 810 && d.up?.y === 50, "default off: drag to_position releases on that point", d.up);
 
   if (isWindowsOrWsl() && detectInstalledChromium()) {
     console.log("7. attach_cdp default");

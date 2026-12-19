@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import os from "node:os";
+import { Script } from "node:vm";
 import type { Browser, BrowserType, BrowserServer, BrowserContext, Page } from "playwright";
 import { playwright } from "./playwright.js";
 import { connectBrowserStack, type BrowserStackCaps } from "./browserstack.js";
@@ -10,6 +11,15 @@ import { parseIntEnv } from "../config.js";
 import type { SessionHook } from "../plugins/types.js";
 
 export type BrowserName = "chromium" | "firefox" | "webkit";
+
+/** A script that doesn't parse would fail only in the page's console, after every page script ran unwatched. */
+export function checkInitScript(script: string): void {
+  try {
+    new Script(script);
+  } catch (e) {
+    throw new Error(`init_script doesn't parse: ${(e as Error).message}`);
+  }
+}
 
 /**
  * The user-agent string a visible window of this Chromium sends: the
@@ -371,6 +381,8 @@ export interface LaunchOptions {
   sessionHooks?: SessionHook[];
   /** Name of the tool launching this session (passed to session hooks). */
   toolName?: string;
+  /** JavaScript run in every page and frame before the page's own scripts. */
+  init_script?: string;
 }
 
 /**
@@ -473,6 +485,7 @@ async function launchBrowserWithRetry(
 }
 
 export async function launchSession(options: LaunchOptions): Promise<BrowserSession> {
+  if (options.init_script !== undefined) checkInitScript(options.init_script);
   await semaphore.acquire();
 
   // If the tool was already aborted while we were queued on the semaphore,
@@ -541,6 +554,7 @@ export async function launchSession(options: LaunchOptions): Promise<BrowserSess
 
     const context = await browser.newContext(contextOptions);
     if (!useBrowserStack) await blockFileUrlsOutsideRoot(context, browserName);
+    if (options.init_script !== undefined) await context.addInitScript(options.init_script);
     // Real BrowserStack devices boot slowly — the first navigation can take
     // far longer than a local browser, so give the context a generous default.
     context.setDefaultTimeout(browserStackDevice ? 120000 : 30000);

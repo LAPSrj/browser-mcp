@@ -16,6 +16,9 @@
  *   6. A tag mismatch stops pairing; no frontend found drops editor ids.
  *   7. The wrapper's data-draggable="true" (set while the caret is in the
  *      block) is stripped; nested content keeps its own.
+ *   8. The wrapper's inline transform-origin: center center (left by the
+ *      block move animation) is stripped, with the z-index: 1 next to it;
+ *      nested content and a z-index: 1 on a block that didn't move stay.
  *
  * Usage: node tests/test-wp-gutenberg-block-html-ids.mjs
  */
@@ -120,6 +123,35 @@ try {
     assert(
       norm === `<section><div data-draggable="true">x</div></section>`,
       "wrapper loses data-draggable, nested content keeps it",
+      norm,
+    );
+  }
+
+  console.log("\n8. Inline style left by the block move animation");
+  {
+    await setStore(page, { [C1]: {}, [C2]: {}, [C3]: {} });
+    // Written through el.style, as the animation does, so the test reads the
+    // browser's own serialization.
+    const editor = await page.evaluate(([c1, c2, c3]) => {
+      const tpl = document.createElement("template");
+      tpl.innerHTML =
+        `<section data-block="${c1}" style="color: red;">` +
+        `<div data-block="${c2}"><span style="transform-origin: center center;">x</span></div>` +
+        `<p data-block="${c3}" style="z-index: 1;">y</p>` +
+        `</section>`;
+      const [root, inner] = tpl.content.querySelectorAll("section, div");
+      for (const el of [root, inner]) el.style.transformOrigin = "center center";
+      root.style.zIndex = "1";
+      return root.outerHTML;
+    }, [C1, C2, C3]);
+    const norm = await normalizeBlockHtmlOnPage(page, editor);
+    assert(
+      norm ===
+        `<section style="color: red">` +
+        `<div><span style="transform-origin: center center">x</span></div>` +
+        `<p style="z-index: 1">y</p>` +
+        `</section>`,
+      "moved wrappers lose transform-origin and its z-index; other styles, nested content and an unmoved z-index stay",
       norm,
     );
   }

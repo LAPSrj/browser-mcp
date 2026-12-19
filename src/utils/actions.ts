@@ -20,6 +20,7 @@ export interface ClickAction {
   optional?: boolean;
   timeout?: number;
   force?: boolean;
+  position?: { x: number; y: number };
 }
 
 export interface TypeAction {
@@ -60,6 +61,7 @@ export interface HoverAction {
   optional?: boolean;
   timeout?: number;
   force?: boolean;
+  position?: { x: number; y: number };
 }
 
 export interface SelectAction {
@@ -167,6 +169,7 @@ export async function runActions(
           const opts: Record<string, unknown> = {};
           if (timeout !== undefined) opts.timeout = timeout;
           if (a.force) opts.force = true;
+          if (a.position) opts.position = a.position;
           const { locator, selector } = await locate(page, a.selector);
           await pointerActionFailingFastWhenCovered(locator, "click", selector, opts);
           break;
@@ -202,6 +205,7 @@ export async function runActions(
           const opts: Record<string, unknown> = {};
           if (timeout !== undefined) opts.timeout = timeout;
           if (a.force) opts.force = true;
+          if (a.position) opts.position = a.position;
           const { locator, selector } = await locate(page, a.selector);
           await pointerActionFailingFastWhenCovered(locator, "hover", selector, opts);
           break;

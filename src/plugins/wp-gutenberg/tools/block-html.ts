@@ -26,6 +26,9 @@ import {
   normalizeBlockHtmlOnPage,
   collectEditorBlockIds,
   reconcileGeneratedIds,
+  markEditorBlockNames,
+  ignoreOtherNamespaces,
+  type IgnoredBlockCount,
 } from "../utils/normalize-html.js";
 import { resolveGutenbergSession } from "../utils/session.js";
 
@@ -51,6 +54,7 @@ export function createBlockHtmlHandler(
     strip_classes?: string[];
     strip_css_vars?: string[];
     strip_subtrees?: string[];
+    compare_namespaces?: string[];
     session_id?: string;
     site?: string;
     allow_write?: boolean;
@@ -68,6 +72,7 @@ export function createBlockHtmlHandler(
       strip_classes,
       strip_css_vars,
       strip_subtrees,
+      compare_namespaces,
       session_id,
       allow_write,
     } = params;
@@ -300,7 +305,7 @@ export function createBlockHtmlHandler(
       };
       const normalizedEditorHtml = await normalizeBlockHtmlOnPage(
         resolved.page,
-        editorRawHtml,
+        compare_namespaces ? await markEditorBlockNames(resolved.page, editorRawHtml) : editorRawHtml,
         normalizeOptions,
       );
       // Read wrapper ids + anchors now: the normalized HTML no longer has
@@ -373,10 +378,25 @@ export function createBlockHtmlHandler(
         }
       }
 
+      let comparedEditorHtml = normalizedEditorHtml;
+      let comparedFrontendHtml = normalizedFrontendHtml;
+      let ignoredBlocks: IgnoredBlockCount[] | null = null;
+      if (compare_namespaces) {
+        const kept = await ignoreOtherNamespaces(
+          resolved.page,
+          normalizedEditorHtml,
+          normalizedFrontendHtml,
+          compare_namespaces,
+        );
+        comparedEditorHtml = kept.editor;
+        comparedFrontendHtml = kept.frontend;
+        ignoredBlocks = kept.ignored;
+      }
+
       const { editor: editorHtml, frontend: frontendHtml } = await reconcileGeneratedIds(
         resolved.page,
-        normalizedEditorHtml,
-        normalizedFrontendHtml,
+        comparedEditorHtml,
+        comparedFrontendHtml,
         editorBlockIds,
       );
 
@@ -387,9 +407,11 @@ export function createBlockHtmlHandler(
         editor: editorHtml,
         frontend: frontendHtml,
         frontend_matched_by: frontendMatchedBy,
+        ...(ignoredBlocks ? { ignored_blocks: ignoredBlocks } : {}),
         ...diagnostics,
       };
 
+      const ignoredCount = ignoredBlocks?.reduce((n, s) => n + s.count, 0) ?? 0;
       const frontendPart = frontendHtml === null
         ? `frontend not found${diagnostics.frontend_error ? ` (${diagnostics.frontend_error})` : ""}`
         : `frontend ${frontendHtml.length} chars (matched by ${frontendMatchedBy}), ` +
@@ -398,7 +420,9 @@ export function createBlockHtmlHandler(
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         _summary:
           `${blockName ?? "unknown block"} (source ${effectiveSource}): ` +
-          `editor ${editorHtml.length} chars, ${frontendPart}.`,
+          `editor ${editorHtml.length} chars` +
+          (ignoredCount > 0 ? ` (${ignoredCount} blocks from other namespaces ignored)` : "") +
+          `, ${frontendPart}.`,
       };
       const backWarning = await editor.back();
       if (backWarning) resolved.warnings.push(backWarning);

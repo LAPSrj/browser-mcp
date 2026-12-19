@@ -24,7 +24,10 @@ import type { Page } from "playwright";
  *     tabindex="0", and the bare "wp-block" class — but only on the
  *     wrapper, so user content keeps its own draggable/aria-label/tabindex.
  *     A wrapper whose block the store disables also loses tabindex="-1",
- *     inert="true" and is-editing-disabled.
+ *     inert="true" and is-editing-disabled. A wrapper whose block changed
+ *     position loses the inline transform-origin: center center that
+ *     Gutenberg's move animation never clears, and the z-index: 1 that
+ *     older versions leave next to it.
  *   - Attributes are sorted by name on every element.
  *   - Generated ids are left alone here. The editor wrapper's
  *     id="block-{clientId}" and whatever id the theme generates on the
@@ -167,6 +170,11 @@ export async function normalizeBlockHtmlOnPage(
       /^min-width\s*:\s*1px$/i,
     ];
 
+    // useMovingAnimation writes both in one callback and clears only the
+    // transform, so the z-index is its leftover only next to the origin.
+    const MOVED_BLOCK_ORIGIN = /^transform-origin\s*:\s*center center$/i;
+    const MOVED_BLOCK_STYLE_DROP = [MOVED_BLOCK_ORIGIN, /^z-index\s*:\s*1$/i];
+
     // The block wrapper is the element that originally carried data-block.
     // Identify it BEFORE stripping data-block so wrapper-specific rules
     // (aria-label="Block: …", draggable="true", bare "wp-block" class) can
@@ -287,6 +295,10 @@ export async function normalizeBlockHtmlOnPage(
         // Bare "wp-block" class is wrapper-only editor decoration; the
         // frontend keeps wp-block-{slug} but not bare wp-block.
         stripClasses(el, (c) => c === "wp-block");
+        const moved = (el.getAttribute("style") ?? "")
+          .split(";")
+          .some((d) => MOVED_BLOCK_ORIGIN.test(d.trim()));
+        if (moved) stripStyleDeclarations(el, MOVED_BLOCK_STYLE_DROP);
         // A block the store disables (e.g. template parts in a post editor)
         // gets these from useBlockProps. Stale markers on a block the store
         // doesn't disable stay, because they mean the read came too early.
@@ -452,6 +464,135 @@ export async function normalizeBlockHtmlOnPage(
     extraCssVars: stripCssVars,
     extraSubtrees: stripSubtrees,
   });
+}
+
+/**
+ * Attribute that keeps each inner block's name through normalization, which
+ * strips data-type. ignoreOtherNamespaces() reads and removes it.
+ */
+export const BLOCK_NAME_ATTR = "bmcp-block-name";
+
+/** Copy data-type onto BLOCK_NAME_ATTR for every block under the root. */
+export async function markEditorBlockNames(page: Page, rawEditorHtml: string): Promise<string> {
+  return page.evaluate(({ raw, attr }) => {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = raw;
+    const root = tpl.content.firstElementChild;
+    if (!root) return raw;
+    for (const el of Array.from(root.querySelectorAll("[data-block][data-type]"))) {
+      el.setAttribute(attr, el.getAttribute("data-type")!);
+    }
+    return root.outerHTML;
+  }, { raw: rawEditorHtml, attr: BLOCK_NAME_ATTR });
+}
+
+/** A block name and how many outermost blocks with it were ignored. */
+export interface IgnoredBlockCount {
+  name: string;
+  count: number;
+}
+
+/**
+ * Take blocks outside `namespaces` out of a normalized editor/frontend pair.
+ * The editor HTML must come from markEditorBlockNames(). Each such block
+ * under the root becomes <ignored-block name="…"> on both sides, holding the
+ * outermost blocks from `namespaces` that were inside it, which are compared
+ * as usual. The frontend has no block markers, so its counterpart is the
+ * element at the same position (same tag), and a kept inner block's
+ * counterpart is the matching wrapper inside it (same tag and default class
+ * wp-block-…, else same tag and class list), counted in order per name. An
+ * editor block without a counterpart still becomes a marker, so the frontend
+ * markup it should have matched shows as a difference.
+ */
+export async function ignoreOtherNamespaces(
+  page: Page,
+  editorHtml: string,
+  frontendHtml: string | null,
+  namespaces: string[],
+): Promise<{ editor: string; frontend: string | null; ignored: IgnoredBlockCount[] }> {
+  return page.evaluate(({ editorRaw, frontendRaw, owned, attr }) => {
+    const parse = (html: string): Element | null => {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html;
+      return tpl.content.firstElementChild;
+    };
+    const editorRoot = parse(editorRaw);
+    if (!editorRoot) return { editor: editorRaw, frontend: frontendRaw, ignored: [] };
+    const frontendRoot = frontendRaw === null ? null : parse(frontendRaw);
+
+    const ownedNamespaces = new Set(owned);
+    const counts = new Map<string, number>();
+    const nameOf = (el: Element): string | null => el.getAttribute(attr);
+    const isOwnedBlock = (el: Element): boolean => {
+      const name = nameOf(el);
+      return name !== null && ownedNamespaces.has(name.split("/")[0]);
+    };
+    const marker = (name: string): Element => {
+      const m = document.createElement("ignored-block");
+      m.setAttribute("name", name);
+      return m;
+    };
+    // Keep only elements with no ancestor in the list below `within`.
+    const outermost = (els: Element[], within: Element): Element[] =>
+      els.filter((el) => {
+        for (let a = el.parentElement; a && a !== within; a = a.parentElement) {
+          if (els.includes(a)) return false;
+        }
+        return true;
+      });
+    // Gutenberg's getBlockDefaultClassName().
+    const defaultClass = (name: string): string =>
+      `wp-block-${name.replace(/^core\//, "").replace("/", "-")}`;
+
+    const counterpartsIn = (f: Element, kept: Element[]): (Element | null)[] => {
+      const all = Array.from(f.querySelectorAll("*"));
+      const nth = new Map<string, number>();
+      return kept.map((k) => {
+        const name = nameOf(k)!;
+        const cls = defaultClass(name);
+        const matches = k.classList.contains(cls)
+          ? (c: Element) => c.tagName === k.tagName && c.classList.contains(cls)
+          : (c: Element) => c.tagName === k.tagName && (c.getAttribute("class") ?? "") === (k.getAttribute("class") ?? "");
+        const i = nth.get(name) ?? 0;
+        nth.set(name, i + 1);
+        return outermost(all.filter(matches), f)[i] ?? null;
+      });
+    };
+
+    const ignore = (e: Element, f: Element | null): void => {
+      const name = nameOf(e)!;
+      const kept = outermost(Array.from(e.querySelectorAll(`[${attr}]`)).filter(isOwnedBlock), e);
+      const keptFrontend = f ? counterpartsIn(f, kept) : kept.map(() => null);
+      const eMarker = marker(name);
+      const fMarker = marker(name);
+      kept.forEach((k, i) => {
+        const fk = keptFrontend[i];
+        walk(k, fk);
+        eMarker.append(k);
+        if (fk) fMarker.append(fk);
+      });
+      e.replaceWith(eMarker);
+      f?.replaceWith(fMarker);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    };
+
+    const walk = (e: Element, f: Element | null): void => {
+      const fKids = f ? Array.from(f.children) : [];
+      Array.from(e.children).forEach((ek, i) => {
+        const fk = fKids[i]?.tagName === ek.tagName ? fKids[i] : null;
+        if (nameOf(ek) !== null && !isOwnedBlock(ek)) ignore(ek, fk);
+        else walk(ek, fk);
+      });
+    };
+    walk(editorRoot, frontendRoot?.tagName === editorRoot.tagName ? frontendRoot : null);
+
+    for (const el of Array.from(editorRoot.querySelectorAll(`[${attr}]`))) el.removeAttribute(attr);
+    return {
+      editor: editorRoot.outerHTML,
+      frontend: frontendRoot ? frontendRoot.outerHTML : null,
+      ignored: Array.from(counts, ([n, count]) => ({ name: n, count })),
+    };
+  }, { editorRaw: editorHtml, frontendRaw: frontendHtml, owned: namespaces, attr: BLOCK_NAME_ATTR });
 }
 
 /** One block wrapper in the editor HTML, in document order. */

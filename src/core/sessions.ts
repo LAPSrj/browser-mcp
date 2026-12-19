@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import fs from "node:fs/promises";
-import type { Browser, BrowserContext, BrowserServer, Dialog, Page } from "playwright";
+import type { Browser, BrowserContext, BrowserServer, Dialog, Disposable, Page } from "playwright";
 import { playwright } from "../utils/playwright.js";
 import { trimMemoryWhenIdle } from "../utils/memory-trim.js";
-import { getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, visibleLanguageArgs, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
+import { checkInitScript, getBrowserType, gpuLaunchOverrides, matchVisibleChromium, realisticUserAgent, visibleChromiumReady, visibleLanguageArgs, warmUpFirstFrame, type BrowserName } from "../utils/browser.js";
 import { connectBrowserStack } from "../utils/browserstack.js";
 import { forceKillProfile, otherProcessSessionCount, setBrowserWindows, spawnAttachCdpRelay, type AttachCdpHandle, type WindowResult } from "../utils/cdp-relay.js";
 import { readSidecar, setSessionTabs, takeDeadTabs } from "../utils/browser-sidecar.js";
@@ -391,6 +391,12 @@ export interface OpenSessionOptions extends MediaSettings {
    * for attach_cdp, <output_dir>/downloads otherwise.
    */
   download_dir?: string;
+  /**
+   * JavaScript run in every page and frame of the session before the page's
+   * own scripts. With attach_cdp it goes on each session tab, because the
+   * context is shared with the user's and other sessions' tabs.
+   */
+  init_script?: string;
 }
 
 export interface TabInfo {
@@ -448,6 +454,7 @@ export interface SessionSnapshot {
   has_touch?: boolean;
   /** The session's emulate_media settings at pause time. */
   media?: MediaSettings;
+  init_script?: string;
   /** Browser engine. resume_session refuses if the consumer requests a different engine. */
   browser: BrowserName;
   /** ISO timestamp the snapshot was taken — for debugging stale snapshots. */
@@ -500,6 +507,9 @@ interface Session {
   humanBehavior: boolean;
   /** Media features every tab of the session emulates (open_session, emulate_media). */
   media: MediaSettings;
+  initScript?: string;
+  /** attach_cdp tab init scripts, removed on close from the tabs that stay open. */
+  pageInitScripts: Disposable[];
   downloads: DownloadTracker;
   prompts: PromptTracker;
   /** The context "dialog" listener, removed on close: an attach_cdp context outlives the session. */
@@ -569,6 +579,7 @@ class SessionManager {
         "has_touch is not supported with attach_cdp: the session reuses the profile's existing browser context, and touch can only be set on a new one. Open a session without attach_cdp.",
       );
     }
+    if (opts.init_script !== undefined) checkInitScript(opts.init_script);
 
     const browserName = opts.browser ?? "chromium";
     const outputDir = opts.output_dir ?? ".browser";
@@ -836,8 +847,13 @@ class SessionManager {
       }
     }
     if (opts.attach_cdp) await emulateFocus(page, "main");
+    const pageInitScripts: Disposable[] = [];
     try {
       await applyMedia(page, media, !!opts.attach_cdp);
+      if (opts.init_script !== undefined) {
+        if (opts.attach_cdp) pageInitScripts.push(await page.addInitScript(opts.init_script));
+        else await context.addInitScript(opts.init_script);
+      }
     } catch (e) {
       if (server) {
         await browser.close().catch(() => {});
@@ -897,6 +913,8 @@ class SessionManager {
       windowPid,
       humanBehavior: opts.human_behavior ?? !!opts.attach_cdp,
       media,
+      initScript: opts.init_script,
+      pageInitScripts,
       downloads,
       prompts,
       onDialog,
@@ -980,6 +998,10 @@ class SessionManager {
         this.attachPageLifecycle(session, popupPage, tid);
         this.ownPage(session, popupPage);
         logMediaFailure(applyMedia(popupPage, session.media, session.isAttachCdp), popupPage, tid);
+        // The popup's first page has already started, so the script runs from its next navigation.
+        this.addTabInitScript(session, popupPage).catch((e) => {
+          console.error(`[browser-mcp] could not add init_script to tab "${tid}" (${(e as Error).message})`);
+        });
         // A window.open() popup gets its own window; hide it with the rest.
         if (session.windowPid) {
           try {
@@ -992,6 +1014,12 @@ class SessionManager {
     });
 
     return this.info(session);
+  }
+
+  /** A launched session's context-level init script already covers its new tabs. */
+  private async addTabInitScript(s: Session, page: Page): Promise<void> {
+    if (!s.isAttachCdp || s.initScript === undefined) return;
+    s.pageInitScripts.push(await page.addInitScript(s.initScript));
   }
 
   /**
@@ -1360,6 +1388,9 @@ class SessionManager {
     this.attachPageLifecycle(s, page, tid);
     // Not awaited: a dialog no session answered may be open on the tab, and it holds the call.
     logMediaFailure(applyMedia(page, s.media, s.isAttachCdp), page, tid);
+    this.addTabInitScript(s, page).catch((e) => {
+      console.error(`[browser-mcp] could not add init_script to tab "${tid}" (${(e as Error).message})`);
+    });
     this.touch(opts.session_id);
     return { tab_id: tid, url: page.url() };
   }
@@ -1415,6 +1446,7 @@ class SessionManager {
       timezone: s.pauseFields.timezone,
       has_touch: s.pauseFields.has_touch,
       ...(Object.keys(s.media).length > 0 ? { media: s.media } : {}),
+      ...(s.initScript !== undefined ? { init_script: s.initScript } : {}),
       browser: s.browserName,
       paused_at: new Date().toISOString(),
     };
@@ -1464,6 +1496,7 @@ class SessionManager {
       timezone: snap.timezone,
       has_touch: snap.has_touch,
       ...snap.media,
+      init_script: snap.init_script,
       storageState: snap.storage_state,
       headless: opts.headless,
       idle_ttl_ms: opts.idle_ttl_ms,
@@ -1508,6 +1541,7 @@ class SessionManager {
     this.ownPage(s, page);
     if (s.isAttachCdp) await emulateFocus(page, tid);
     await applyMedia(page, s.media, s.isAttachCdp);
+    await this.addTabInitScript(s, page);
     if (url) {
       await watchPrompts(s.prompts, page, tid);
       await gotoUntilPrompt(s.prompts, page, url);
@@ -1788,6 +1822,7 @@ class SessionManager {
           [...s.pages.values()].filter((p) => !p.isClosed()).map((p) => p.emulateMedia(STOP_EMULATING_MEDIA).catch(() => {})),
         );
       }
+      await Promise.all(s.pageInitScripts.map((d) => d.dispose().catch(() => {})));
       const owned = [...s.ownedPages].filter((p) => !p.isClosed());
       if (owned.length > 0 && s.context.pages().some((p) => !s.ownedPages.has(p))) {
         for (const p of owned) {

@@ -7,6 +7,7 @@ import type {
   PluginConfigSchema,
 } from "../types.js";
 import { actionSchema, actionsDesc, useSchemaField, browserStackFields } from "../../utils/schemas.js";
+import { BACKGROUND_PATTERN, BACKGROUND_DESC } from "../../utils/flatten-alpha.js";
 import { sessionManager } from "../../core/sessions.js";
 import { consoleCaptureTool } from "./tools/console-capture.js";
 import { domSnapshotTool } from "./tools/dom-snapshot.js";
@@ -192,6 +193,8 @@ const devPlugin: ScreenshotPlugin = {
       })) as any,
     });
 
+    const backgroundSchema = z.string().regex(BACKGROUND_PATTERN).optional().describe(BACKGROUND_DESC);
+
     // ---------- visual_diff ----------
     ctx.registerTool({
       name: "visual_diff",
@@ -205,6 +208,7 @@ const devPlugin: ScreenshotPlugin = {
         threshold: z.number().optional().describe("Per-pixel threshold 0-1; overrides mode"),
         maxDiffPercent: z.number().optional().describe("Max diff % that still matches (default 5)"),
         crop: z.boolean().optional().describe("Crop both to the smaller size when sizes differ (default false)"),
+        background: backgroundSchema,
         ...useSchemaField,
       },
       handler: async (params) =>
@@ -243,6 +247,7 @@ const devPlugin: ScreenshotPlugin = {
         mode: z.enum(["precise", "design"]).optional().describe('"precise" (threshold 0.1) for screenshots of the same page, "design" (0.3) for design mockups (default "precise")'),
         threshold: z.number().optional().describe("Per-pixel threshold 0-1; overrides mode"),
         maxDiffPercent: z.number().optional().describe("Max diff % that still matches (default 5)"),
+        background: backgroundSchema,
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
@@ -282,6 +287,7 @@ const devPlugin: ScreenshotPlugin = {
         mode: z.enum(["precise", "design"]).optional().describe('Default "precise"'),
         threshold: z.number().optional().describe("Per-pixel threshold 0-1"),
         maxDiffPercent: z.number().optional().describe("Default 5"),
+        background: backgroundSchema,
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
@@ -339,6 +345,7 @@ const devPlugin: ScreenshotPlugin = {
         outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
         mode: z.enum(["precise", "design"]).optional().describe('Default "design". Affects only the baseline/aligned diff scores, not the search'),
         threshold: z.number().optional().describe("Per-pixel threshold 0-1; overrides mode"),
+        background: backgroundSchema,
         waitForNetworkIdle: z.boolean().optional().describe("Default true"),
         useBrowserStack: z.boolean().optional().describe("Default false"),
         ...browserStackFields,
@@ -447,6 +454,9 @@ const devPlugin: ScreenshotPlugin = {
         session_id: z.string().optional().describe(sessionIdDesc),
         tab_id: z.string().optional().describe(tabIdDesc),
         script: z.string().describe("Body of an async function: `await` works, use `return` to yield a value"),
+        init_script: z.string().optional().describe(
+          "One-shot browser only: JavaScript run in every page and frame before the page's own scripts. For a session, pass it to open_session",
+        ),
         browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('One-shot browser only (default "chromium")'),
         viewport: z.object({ width: z.number(), height: z.number() }).optional().describe("One-shot browser only (default 1280x720)"),
         actions: z.array(actionSchema).optional().describe(actionsDesc),

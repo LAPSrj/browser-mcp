@@ -14,6 +14,7 @@ import {
 import { findBlockOnFrontend } from "../utils/frontend-locator.js";
 import { resolveGutenbergSession } from "../utils/session.js";
 import { settleElementForCapture, settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
+import { captureElement } from "../../../utils/element-capture.js";
 
 export function createScreenshotBlockHandler(
   core: CoreUtils,
@@ -106,7 +107,7 @@ export function createScreenshotBlockHandler(
         let screenshotBuffer: Buffer;
         try {
           await blockElement.waitFor({ state: "visible", timeout: 5000 });
-          screenshotBuffer = await blockElement.screenshot({ type: "png" });
+          screenshotBuffer = (await captureElement(blockElement)).png;
         } catch {
           screenshotBuffer = await resolved.page.screenshot({ type: "png" });
           content.push({ type: "text", text: "Could not isolate block element — full editor screenshot taken instead." });
@@ -196,27 +197,12 @@ export function createScreenshotBlockHandler(
               try {
                 const settle = await settleElementForCapture(locator);
                 if (!settle.settled) content.push({ type: "text", text: formatSettleWarning(settle, "The frontend block") });
-                const box = await locator.boundingBox();
-                if (box) {
-                  if (frontend_padding > 0) {
-                    const clipX = Math.max(0, Math.floor(box.x - frontend_padding));
-                    const clipY = Math.max(0, Math.floor(box.y - frontend_padding));
-                    const clipW = Math.ceil(box.width + frontend_padding * 2);
-                    const clipH = Math.ceil(box.height + frontend_padding * 2);
-                    frontendBuffer = await resolved.page.screenshot({
-                      type: "png",
-                      clip: { x: clipX, y: clipY, width: clipW, height: clipH },
-                    });
-                    mode = `cropped+padding=${frontend_padding}`;
-                  } else {
-                    frontendBuffer = await locator.screenshot({ type: "png" });
-                    mode = "cropped";
-                  }
-                  content.push({
-                    type: "text",
-                    text: `Frontend matched by: ${matchedSelector}${lookup.matches.length > 1 ? ` (${lookup.matches.length} total matches, used first)` : ""}`,
-                  });
-                }
+                frontendBuffer = (await captureElement(locator, { padding: frontend_padding })).png;
+                mode = frontend_padding > 0 ? `cropped+padding=${frontend_padding}` : "cropped";
+                content.push({
+                  type: "text",
+                  text: `Frontend matched by: ${matchedSelector}${lookup.matches.length > 1 ? ` (${lookup.matches.length} total matches, used first)` : ""}`,
+                });
               } catch {
                 // Fall through to full-page capture
               }

@@ -134,6 +134,72 @@ export async function settlePageForCapture(
   }, { scrollThrough: opts.scrollThrough, timeout: timeoutMs });
 }
 
+export interface FontFaceRef {
+  family: string;
+  weight: string;
+  style: string;
+}
+
+export interface FontIssues {
+  /** Faces the page asked for that didn't load, so text set in them renders in a fallback font. */
+  failed: FontFaceRef[];
+  /** Faces still loading at the timeout. A screenshot waits on them until it times out. */
+  pending: FontFaceRef[];
+  /** Font requests that failed or answered with an HTTP error, with the reason. */
+  failedRequests: Array<{ url: string; reason: string }>;
+  waitedMs: number;
+}
+
+/**
+ * Call before navigating, then settle() before reading layout or capturing.
+ * settle() waits until the page's font loads finish, so a font requested late
+ * (by text an action reveals) is in use before anything is measured. It
+ * returns null when every requested face loaded, and never throws for a font
+ * that fails or never answers.
+ */
+export function watchFonts(page: Page): { settle(opts?: { timeoutMs?: number }): Promise<FontIssues | null> } {
+  const failedRequests = new Map<string, string>();
+  page.on("requestfailed", (req) => {
+    if (req.resourceType() !== "font" || failedRequests.has(req.url())) return;
+    failedRequests.set(req.url(), req.failure()?.errorText ?? "request failed");
+  });
+  page.on("response", (res) => {
+    if (res.request().resourceType() === "font" && !res.ok()) failedRequests.set(res.url(), `HTTP ${res.status()}`);
+  });
+
+  return {
+    async settle(opts = {}) {
+      const faces = await page.evaluate(async (timeout) => {
+        const start = performance.now();
+        const left = () => timeout - (performance.now() - start);
+        // A font that arrives can change the layout and start another load.
+        do {
+          await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, Math.max(0, left())))]);
+        } while (document.fonts.status === "loading" && left() > 0);
+        const withStatus = (status: FontFaceLoadStatus) => Array.from(document.fonts)
+          .filter((f) => f.status === status)
+          .map((f) => ({ family: f.family, weight: f.weight, style: f.style }));
+        return { failed: withStatus("error"), pending: withStatus("loading"), waitedMs: Math.round(performance.now() - start) };
+      }, opts.timeoutMs ?? 10000);
+      if (faces.failed.length === 0 && faces.pending.length === 0) return null;
+      return { ...faces, failedRequests: [...failedRequests].map(([url, reason]) => ({ url, reason })) };
+    },
+  };
+}
+
+export function formatFontIssues(f: FontIssues, what = "The page"): string {
+  const names = (faces: FontFaceRef[]) => faces.map((x) => `${x.family} ${x.weight} ${x.style}`).join(", ");
+  const parts: string[] = [];
+  if (f.failed.length > 0) {
+    const why = f.failedRequests.map((r) => `${r.url}: ${r.reason}`).join("; ");
+    parts.push(`${what} didn't load ${f.failed.length} font face(s) (${names(f.failed)}), so text set in them renders in a fallback font${why ? `. Failed requests: ${why}` : ""}.`);
+  }
+  if (f.pending.length > 0) {
+    parts.push(`${what} was still loading ${f.pending.length} font face(s) after ${f.waitedMs} ms (${names(f.pending)}).`);
+  }
+  return parts.join(" ");
+}
+
 export function formatSettleWarning(r: SettleResult, what = "The element"): string {
   return `${what} still had ${r.pending} animation(s) or image load(s) running after ${r.waitedMs} ms, so the capture may show it mid-animation.`;
 }

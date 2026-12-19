@@ -94,7 +94,7 @@ JSON values work as-is: `--viewports='[{"width":375,"height":812}]'`.
 
 | Tool | Purpose |
 |---|---|
-| `open_session` | Start a persistent browser session. Returns `session_id`. Optional `browser`, `viewport`, `url`, `user_agent`, `locale`, `timezone`, `record_video`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`, `headless`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors`, `has_touch`, `reduced_motion`, `color_scheme`, `forced_colors`, `contrast`, `human_behavior`, `download_dir`, `useBrowserStack`, `browserStackOs`, `browserStackOsVersion`, `browserStackDevice`, `browserStackLocal`, `browserStackLocalLog`. |
+| `open_session` | Start a persistent browser session. Returns `session_id`. Optional `browser`, `viewport`, `url`, `user_agent`, `locale`, `timezone`, `record_video`, `idle_ttl_ms`, `wall_ttl_ms`, `output_dir`, `headless`, `attach_cdp`, `auto_launch`, `executable_path`, `user_data_dir`, `ignore_https_errors`, `has_touch`, `reduced_motion`, `color_scheme`, `forced_colors`, `contrast`, `human_behavior`, `download_dir`, `init_script`, `useBrowserStack`, `browserStackOs`, `browserStackOsVersion`, `browserStackDevice`, `browserStackLocal`, `browserStackLocalLog`. |
 | `emulate_media` | Set the reduced motion, color scheme, forced colors and contrast preferences every tab of a session reports. See [Media preferences](#media-preferences-emulate_media). |
 | `close_session` | Close a session by id. Returns video paths if recording was on. |
 | `list_sessions` | List open sessions with tabs, TTLs, and next expiry. |
@@ -136,6 +136,21 @@ lists it in `applies_after_dialog`. It works in Chromium, Firefox and WebKit
 and with `attach_cdp`, and closing an `attach_cdp` session stops the
 emulation on tabs that stay open. The CSS media type (`print`) isn't offered, because Chromium drops it on the next
 navigation in browser-mcp's sessions; `save_pdf` renders print styles.
+
+#### Scripts before the page's own (`init_script`)
+
+`open_session({ init_script })` runs a string of JavaScript in every page and
+frame of the session after the document is created and before any of the
+page's scripts, on every navigation. It's how to see what a page sets up at
+startup, for example by wrapping `EventTarget.prototype.addEventListener` or
+`IntersectionObserver` and logging each call to a global that
+`evaluate_script` reads later. It covers the session's popups and `open_tab`
+tabs, and `pause_session` keeps it. With `attach_cdp` the browser context is
+shared with the user's tabs and other sessions, so the script goes on this
+session's tabs only. A popup or a `claim_tab` tab there gets it from its next
+navigation, and closing the session removes it from tabs that stay open. The
+one-shot `evaluate_script` takes it too, without `session_id`. A script that
+doesn't parse is refused before the browser opens.
 
 #### Sessions + video
 
@@ -328,10 +343,29 @@ warnings when `force:true` is used on a disabled element.
 
 `click` with `hold_ms` (up to 30000) keeps the button down that long, for
 press-and-hold checks. With `human_behavior` the hold varies by up to 500 ms
-either way on each click, and is at least 50 ms. With `human_behavior`,
-`drag` shifts the pointer a pixel or two while gripping, carries it slower
-than a plain move with a small wobble and sometimes a pause, and settles over
-the target before releasing.
+either way on each click, and is at least 50 ms.
+
+`click`, `hover` and `drag` aim at the middle of the part of the element that
+its ancestors leave visible. Playwright alone aims at the middle of Chromium's
+content box, which an `overflow: hidden` ancestor cuts but an `overflow: clip`
+or `contain: paint` one doesn't, so on a partly clipped element it could aim at
+whatever sits beside the clipping box. `click` and `hover` (and their `actions`
+steps) also take `position`, px from the element's top-left corner inside its
+border (Playwright's origin), to aim at a part that another element doesn't
+cover.
+
+`drag` drops `from_selector` onto `to_selector`, onto a point inside it with
+`to_position` (px from its top-left inside its border), or `by` a px offset from where it
+grabbed, for sliders and slider puzzles whose drop point isn't an element.
+With `human_behavior`, `drag` shifts the pointer a pixel or two while
+gripping, carries it slower than a plain move with a small wobble and
+sometimes a pause, and settles over the target before releasing. A drag
+within about 6 degrees of horizontal or vertical stays close to the line
+instead of arcing.
+
+```json
+{ "tool": "drag", "params": { "session_id": "...", "from_selector": ".slider-handle", "by": { "x": 137, "y": 0 } } }
+```
 
 ```json
 { "tool": "click", "params": { "session_id": "...", "selector": "#submit", "button": "left" } }
@@ -674,7 +708,7 @@ Provides block-level tools for WordPress block editor workflows:
 - `wp-gutenberg_evaluate` — run JS in an authenticated editor page
 - `wp-gutenberg_check_block` — insert + validate + a11y + screenshots; on `template-locked` FSE posts it inserts into the post body (not the locked canvas root), so the validity verdict reflects the real block instead of a false negative
 - `wp-gutenberg_publish` — save / publish a post
-- `wp-gutenberg_block_html` — normalized editor + frontend HTML for structural diffing. Strips Gutenberg-universal noise (RichText UX, useBlockProps decoration, components-* / appender chrome, default classes for `supports.className: false` blocks, semantic no-ops). It clears the editor's block selection before reading, so a block that's selected (as `insert_block` leaves the block it adds) is read the way it renders deselected, like the frontend, without the placeholders a selected block shows for its empty fields. Generated ids get the same value on both sides without matching any theme's id format: the editor's `block-{clientId}` wrapper id becomes the block's anchor when it has one; otherwise it and the id on the frontend element at the same position both become `generated-id-{n}` (or the editor id is removed when the frontend element has none). Ids derived from them (`{id}-heading`) and references in `aria-*`, `for` and `href="#…"` follow. Accepts `strip_attributes` / `strip_classes` / `strip_css_vars` / `strip_subtrees` for project-specific runtime artifacts (intersection observers, scroll listeners, hydration markers). On block-theme posts the editor wraps the post body in a canvas template tree (`core/template-part → main → core/post-content → footer`) where `core/post-content` is a renderer leaf and the post body blocks live in a nested `useEntityBlockEditor("postType","post")` provider invisible to `core/block-editor.getBlocks()`. The default `source: "auto"` detects this case (presence of a `core/post-content` leaf in the canvas tree) and resolves the target against the parsed post body instead — strictly a no-op on classic-theme posts (no leaf, behaviorally identical to `source: "template"`). Pass `source: "template"` to force the canvas-tree resolution (legacy behavior) or `source: "post_content"` to force parsing `getEditedPostContent()` regardless of the canvas state. In `post_content` mode `client_id` is rejected (parsed blocks have synthetic clientIds); use `block_name`, `block_path`, or `block_index`. The reported `client_id` in `post_content` mode is the inner-store clientId read off the located `[data-block]` element.
+- `wp-gutenberg_block_html` — normalized editor + frontend HTML for structural diffing. Strips Gutenberg-universal noise (RichText UX, useBlockProps decoration, components-* / appender chrome, default classes for `supports.className: false` blocks, semantic no-ops). It clears the editor's block selection before reading, so a block that's selected (as `insert_block` leaves the block it adds) is read the way it renders deselected, like the frontend, without the placeholders a selected block shows for its empty fields. `compare_namespaces` (e.g. `["acme"]`) limits the comparison to the blocks you own: each block from another namespace inside the target (core, or a plugin's) becomes `<ignored-block name="core/list">` on both sides, because only its owner can change either side's markup (core/list-item's editor RichText `<div>`, for example). The marker holds the listed-namespace blocks that were inside the ignored block, which are compared as usual, and the response's `ignored_blocks` lists `{ name, count }` per block name, counting only the outermost ignored blocks. The frontend has no block markers, so an ignored block's frontend counterpart is the element at the same position with the same tag, and a kept block inside it pairs with the element that has its tag and default `wp-block-…` class (else its class list), in order per name. An editor block with no counterpart still becomes a marker, so the frontend markup it should have matched shows as a difference. The target block is always compared. Generated ids get the same value on both sides without matching any theme's id format: the editor's `block-{clientId}` wrapper id becomes the block's anchor when it has one; otherwise it and the id on the frontend element at the same position both become `generated-id-{n}` (or the editor id is removed when the frontend element has none). Ids derived from them (`{id}-heading`) and references in `aria-*`, `for` and `href="#…"` follow. Accepts `strip_attributes` / `strip_classes` / `strip_css_vars` / `strip_subtrees` for project-specific runtime artifacts (intersection observers, scroll listeners, hydration markers). On block-theme posts the editor wraps the post body in a canvas template tree (`core/template-part → main → core/post-content → footer`) where `core/post-content` is a renderer leaf and the post body blocks live in a nested `useEntityBlockEditor("postType","post")` provider invisible to `core/block-editor.getBlocks()`. The default `source: "auto"` detects this case (presence of a `core/post-content` leaf in the canvas tree) and resolves the target against the parsed post body instead — strictly a no-op on classic-theme posts (no leaf, behaviorally identical to `source: "template"`). Pass `source: "template"` to force the canvas-tree resolution (legacy behavior) or `source: "post_content"` to force parsing `getEditedPostContent()` regardless of the canvas state. In `post_content` mode `client_id` is rejected (parsed blocks have synthetic clientIds); use `block_name`, `block_path`, or `block_index`. The reported `client_id` in `post_content` mode is the inner-store clientId read off the located `[data-block]` element.
 - `wp-gutenberg_clear_blocks` — wipe the post body's blocks; on `template-locked` FSE posts it empties only the `core/post-content` inner blocks and leaves the surrounding template intact (returns the count removed)
 
 Plus custom actions usable in any tool's `actions[]`: `gutenberg_insert`,
@@ -771,13 +805,13 @@ Every ephemeral tool accepts an `actions` array of pre-run steps:
 
 | Action | Params |
 |---|---|
-| `click` | `selector`, `optional?`, `timeout?`, `force?` |
+| `click` | `selector`, `optional?`, `timeout?`, `force?`, `position?` |
 | `type` | `selector`, `text`, `optional?`, `timeout?` |
 | `wait_for_selector` | `selector`, `optional?`, `timeout?` |
 | `wait` | `ms` |
 | `scroll_to` | `selector`, `optional?`, `timeout?` |
 | `evaluate` | `script` (fire-and-forget; use `evaluate_script` to get a value) |
-| `hover` | `selector`, `optional?`, `timeout?`, `force?` |
+| `hover` | `selector`, `optional?`, `timeout?`, `force?`, `position?` |
 | `select` | `selector`, `value`, `optional?`, `timeout?` |
 | `assert_visible` / `assert_hidden` | `selector`, `timeout?` |
 | `assert_attribute` | `selector`, `attribute`, `equals?` or `absent?` |

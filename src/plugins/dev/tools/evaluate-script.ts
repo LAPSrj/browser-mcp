@@ -10,6 +10,7 @@ export interface EvaluateScriptParams extends BrowserStackTarget {
   session_id?: string;
   tab_id?: string;
   script: string;
+  init_script?: string;
   browser?: string;
   viewport?: { width: number; height: number };
   actions?: AnyAction[];
@@ -23,6 +24,7 @@ export async function evaluateScriptTool(params: EvaluateScriptParams) {
     session_id,
     tab_id,
     script,
+    init_script,
     browser = "chromium",
     viewport = { width: 1280, height: 720 },
     actions = [],
@@ -33,6 +35,12 @@ export async function evaluateScriptTool(params: EvaluateScriptParams) {
   if (!session_id && !url) {
     return {
       content: [{ type: "text" as const, text: "url is required when session_id is not provided" }],
+      isError: true,
+    };
+  }
+  if (session_id && init_script !== undefined) {
+    return {
+      content: [{ type: "text" as const, text: "init_script works only on the one-shot browser; pass it to open_session to run it in a session" }],
       isError: true,
     };
   }
@@ -49,6 +57,7 @@ export async function evaluateScriptTool(params: EvaluateScriptParams) {
       viewport,
       useBrowserStack,
       ...pickBrowserStack(params),
+      init_script,
     });
     page = session.page;
     cleanup = () => closeSession(session);

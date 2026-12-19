@@ -18,6 +18,8 @@ import { findDiffClusters, formatClusters } from "../../../utils/diff-clusters.j
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { resolveGutenbergSession } from "../utils/session.js";
 import { settleElementForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
+import { captureElement } from "../../../utils/element-capture.js";
+import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 
 /**
  * Composite: (post_id, block identifier, referenceImage) → (score, diff PNG,
@@ -45,6 +47,7 @@ export function createCompareBlockHandler(
     mode?: "precise" | "design";
     threshold?: number;
     maxDiffPercent?: number;
+    background?: string;
     viewport?: { width: number; height: number };
     outputDir?: string;
     session_id?: string;
@@ -164,41 +167,7 @@ export function createCompareBlockHandler(
       const matchedSelector = lookup.matches[0].matchedBy;
       const locator = resolved.page.locator(matchedSelector).first();
       const settle = await settleElementForCapture(locator);
-      const box = await locator.boundingBox();
-      if (!box) {
-        return {
-          content: [{ type: "text", text: `Could not get bounding box for ${matchedSelector}.` }],
-          isError: true,
-        };
-      }
-
-      // Clip screenshot to the block's bounding box (plus padding), clamped
-      // to the viewport to avoid Playwright's clip-out-of-bounds error.
-      const clipX = Math.max(0, Math.floor(box.x - frontend_padding));
-      const clipY = Math.max(0, Math.floor(box.y - frontend_padding));
-      const clipW = Math.min(
-        resolvedViewport.width - clipX,
-        Math.ceil(box.width + frontend_padding * 2),
-      );
-      const clipH = Math.min(
-        resolvedViewport.height - clipY,
-        Math.ceil(box.height + frontend_padding * 2),
-      );
-
-      if (clipW <= 0 || clipH <= 0) {
-        return {
-          content: [{
-            type: "text",
-            text: `Block bbox has zero/negative area after viewport clamp. Block box: x=${box.x} y=${box.y} w=${box.width} h=${box.height}. Viewport: ${resolvedViewport.width}x${resolvedViewport.height}.`,
-          }],
-          isError: true,
-        };
-      }
-
-      const frontendBuffer = await resolved.page.screenshot({
-        type: "png",
-        clip: { x: clipX, y: clipY, width: clipW, height: clipH },
-      });
+      const { png: frontendBuffer, rect: { x: clipX, y: clipY } } = await captureElement(locator, { padding: frontend_padding });
       const pageImg = PNG.sync.read(frontendBuffer);
 
       // Compare at the intersection of frontend and reference. Ref is clipped
@@ -210,6 +179,8 @@ export function createCompareBlockHandler(
 
       const refCrop = cropPng(refImg, 0, 0, cmpW, cmpH);
       const liveCrop = cropPng(pageImg, 0, 0, cmpW, cmpH);
+      const transparency = flattenPair(refCrop, liveCrop, params.background);
+      const transparencyLines = describeTransparency(transparency, "the reference", "the frontend capture");
       const diff = new PNG({ width: cmpW, height: cmpH });
       const mismatchedPixels = pixelmatch(refCrop.data, liveCrop.data, diff.data, cmpW, cmpH, { threshold });
       const totalPixels = cmpW * cmpH;
@@ -241,6 +212,7 @@ export function createCompareBlockHandler(
         compare_size: { width: cmpW, height: cmpH },
         frontend_size: { width: pageImg.width, height: pageImg.height },
         reference_size: { width: refImg.width, height: refImg.height },
+        ...(transparencyLines.length > 0 ? { transparency } : {}),
         frontend_matched_by: matchedSelector,
         frontend_match_count: lookup.matches.length,
         block_name: blockName,
@@ -256,6 +228,7 @@ export function createCompareBlockHandler(
       const response: ToolResponse = {
         content: [
           { type: "text", text: JSON.stringify(payload, null, 2) },
+          ...(transparencyLines.length > 0 ? [{ type: "text" as const, text: transparencyLines.join("\n") }] : []),
           { type: "text", text: formatClusters(clusters, clipX, clipY, clusterAnnotations).join("\n") || "(no significant diff clusters)" },
         ],
       };

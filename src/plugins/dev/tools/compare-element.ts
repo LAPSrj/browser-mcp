@@ -12,9 +12,11 @@ import { collectMaskRegions, applyMask, computeMaskCoverage, type IgnoreElement,
 import { findDiffClusters, formatClusters, formatClustersCompact } from "../../../utils/diff-clusters.js";
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { cropPng } from "../../../utils/png-crop.js";
+import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 import type { CompareMode } from "./visual-diff.js";
 
 export interface CompareElementParams extends BrowserStackTarget {
+  background?: string;
   url: string;
   referenceImage: string;
   selector: string;
@@ -285,6 +287,11 @@ export async function compareElementTool(rawParams: CompareElementParams) {
     }
 
     const refCrop = cropPng(refImg, refCropX, refCropY, cropW, cropH);
+    const transparencyLines = describeTransparency(
+      flattenPair(refCrop, pageCrop, params.background),
+      "the reference",
+      "the screenshot",
+    );
 
     const maskCoverage = maskRegions.length > 0
       ? computeMaskCoverage(maskRegions, { x: cropX, y: cropY, width: cropW, height: cropH })
@@ -383,6 +390,7 @@ export async function compareElementTool(rawParams: CompareElementParams) {
           ...(maskRegions.length > 0
             ? [`  Mask: ${maskRegions.length} region${maskRegions.length === 1 ? "" : "s"}, ${maskCoverage.toFixed(1)}% coverage`]
             : []),
+          ...transparencyLines,
           ...formatClustersCompact(clusters, cropX, cropY),
           `  Diff: ${diffPath}`,
           `  Actual: ${actualPath}`,
@@ -406,6 +414,7 @@ export async function compareElementTool(rawParams: CompareElementParams) {
           `  Element box: x=${Math.floor(box.x)} y=${Math.floor(box.y)} w=${Math.ceil(box.width)} h=${Math.ceil(box.height)}`,
           `  Crop region (with ${padding}px padding): x=${cropX} y=${cropY} w=${cropW} h=${cropH}`,
           ...(aligned ? [`  Reference crop origin (aligned): x=${refCropX} y=${refCropY}`] : []),
+          ...transparencyLines,
           ...formatClusters(clusters, cropX, cropY, clusterAnnotations),
           `  Reference: ${referenceImage}`,
           `  Cropped reference saved: ${refCropPath}`,

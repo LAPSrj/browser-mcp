@@ -12,9 +12,11 @@ import { createPreviewBuffer } from "../../../utils/resize.js";
 import { collectMaskRegions, applyMask, type IgnoreElement, type MaskRegion } from "../../../utils/mask.js";
 import { findDiffClusters } from "../../../utils/diff-clusters.js";
 import { clusterShiftRadius, findBestShift, groupSimilarShifts, type BBox } from "../../../utils/diff-shift.js";
+import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 import type { CompareMode } from "./visual-diff.js";
 
 export interface AlignElementsParams extends BrowserStackTarget {
+  background?: string;
   url: string;
   referenceImage: string;
   scope?: string;
@@ -167,6 +169,11 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
     // initialBuffer (used for the saved "before" file) or the live page.
     const liveForScore = PNG.sync.read(initialBuffer);
     const refForScore = PNG.sync.read(refBuffer);
+    const transparencyLines = describeTransparency(
+      flattenPair(refForScore, liveForScore, params.background),
+      "the reference",
+      "the screenshot",
+    );
 
     const maskRegions: MaskRegion[] = await collectMaskRegions(session.page, {
       ignoreImages,
@@ -224,6 +231,7 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
         text: [
           `align_elements: no candidate elements found.`,
           `  Baseline diff: ${baselinePct.toFixed(2)}% (${baselineMismatched} of ${totalPixels} pixels)`,
+          ...transparencyLines,
           `  Clusters: ${baselineClusters.length}`,
           selectors
             ? `  Selectors yielded no matches in the live page.`
@@ -359,13 +367,18 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
       );
       const alignedImg = PNG.sync.read(alignedBuffer);
       const alignedDiff = new PNG({ width: refImg.width, height: refImg.height });
+      // refForScore's translucent pixels were composited over the
+      // pre-transform screenshot, so the aligned diff needs its own copy.
+      const refForAligned = PNG.sync.read(refBuffer);
+      flattenPair(refForAligned, alignedImg, params.background);
       // Apply masks again to the post-transform live image so the final
       // diff is comparable to the baseline pre-transform diff.
       if (maskRegions.length > 0) {
         applyMask(alignedImg, maskRegions, 0, 0);
+        applyMask(refForAligned, maskRegions, 0, 0);
       }
       const alignedMismatched = pixelmatch(
-        refForScore.data,
+        refForAligned.data,
         alignedImg.data,
         alignedDiff.data,
         refImg.width,
@@ -402,6 +415,7 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
     if (parentTransforms.length > 0) {
       summaryLines.push(`  Parent commits: ${parentTransforms.length}`);
     }
+    summaryLines.push(...transparencyLines);
 
     summaryLines.push(`  Before: ${beforePath}`);
     summaryLines.push(`  Baseline diff: ${baselineDiffPath}`);

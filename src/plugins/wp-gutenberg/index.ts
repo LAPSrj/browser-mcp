@@ -5,6 +5,7 @@ import type {
   PluginConfigSchema,
 } from "../types.js";
 import { getSharedWpSites, assertCanWrite } from "../wp/sites.js";
+import { BACKGROUND_PATTERN, BACKGROUND_DESC } from "../../utils/flatten-alpha.js";
 import { createInsertBlockHandler } from "./tools/insert-block.js";
 import { createGetBlocksHandler } from "./tools/get-blocks.js";
 import { createScreenshotBlockHandler } from "./tools/screenshot-block.js";
@@ -185,6 +186,7 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
         mode: z.enum(["precise", "design"]).optional().describe('Default "design"'),
         threshold: z.number().optional().describe("Per-pixel threshold 0-1"),
         maxDiffPercent: z.number().optional().describe("Default 5"),
+        background: z.string().regex(BACKGROUND_PATTERN).optional().describe(BACKGROUND_DESC),
         viewport: z.object({ width: z.number(), height: z.number() }).optional(),
         outputDir: z.string().optional().describe(`Default "${defaultOutputDir}"`),
         session_id: sessionIdSchema,
@@ -278,6 +280,10 @@ const wpGutenbergPlugin: ScreenshotPlugin = {
           'Custom properties to drop from inline styles, with the leading -- (e.g. "--scroll-rotate")',
         ),
         strip_subtrees: z.array(z.string()).optional().describe("Elements with any of these classes are removed with their subtree"),
+        compare_namespaces: z.array(z.string().regex(/^[a-z0-9-]+$/)).min(1).optional().describe(
+          'Block namespaces to compare (e.g. ["acme"]). Blocks from other namespaces inside the target become <ignored-block name="…"> on both sides, ' +
+          "holding the listed-namespace blocks that were inside them, and are counted in ignored_blocks. The target block is always compared",
+        ),
         session_id: sessionIdSchema,
         site: siteSchema,
         allow_write: allowWriteSchema,

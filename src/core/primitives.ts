@@ -9,7 +9,7 @@ import {
   type BrowserName,
 } from "../utils/browser.js";
 import { sessionManager } from "./sessions.js";
-import { useSchemaField, browserStackFields } from "../utils/schemas.js";
+import { useSchemaField, browserStackFields, positionSchema } from "../utils/schemas.js";
 import { resolveLocator, pointerActionFailingFastWhenCovered } from "../utils/locator.js";
 import { locate, locateWhenPresent, frameNote } from "../utils/frames.js";
 import { LONG_TEXT, drag, pressKeys, scrollIntoView, scrollPage, selectOption, setChecked, typeText } from "../utils/input.js";
@@ -37,6 +37,7 @@ import {
   formatSettleWarning,
   type SettleResult,
 } from "../utils/settle-element.js";
+import { captureElement } from "../utils/element-capture.js";
 
 // All the user-replicable browser primitives — the things a human can do
 // in a browser without opening DevTools. Each primitive accepts an
@@ -244,6 +245,11 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
       ).optional().describe(
         "Accept invalid TLS certs, e.g. self-signed local dev (default false; otherwise the page shows a browser error)",
       ),
+      init_script: z.string().optional().describe(
+        "JavaScript run in every page and frame of the session before the page's own scripts, e.g. to wrap addEventListener " +
+          "and log what the page registers. Read what it records with evaluate_script. With attach_cdp it runs only in this " +
+          "session's tabs, and a popup or claim_tab tab gets it from its next navigation.",
+      ),
       ...mediaFields(false),
       download_dir: downloadDirField.describe(
         "Downloads folder. " + DOWNLOAD_DIR_FORMS +
@@ -375,6 +381,7 @@ export const sessionPrimitives: Record<string, PrimitiveDef> = {
         timezone: z.string().optional(),
         has_touch: z.boolean().optional(),
         media: z.object(mediaFields(true)).optional(),
+        init_script: z.string().optional(),
         browser: z.enum(["chromium", "firefox", "webkit"]),
         paused_at: z.string(),
       }).describe("pause_session's snapshot, unchanged"),
@@ -500,7 +507,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       force: z.boolean().optional().describe(
         "Skip actionability checks (visible, enabled, stable). Doesn't prove a real user can reach it; use hit_test for that.",
       ),
-      position: z.object({ x: z.number(), y: z.number() }).optional().describe("px offset from the element's top-left"),
+      position: positionSchema,
       hold_ms: z.number().min(0).max(30000).optional().describe(
         "Hold the button down this long, e.g. for a press-and-hold check. With human_behavior the hold varies by up to 500 ms " +
           "either way (at least 50 ms). Default: no hold, or 50-150 ms with human_behavior.",
@@ -644,6 +651,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
     schema: {
       ...selectorField,
       force: z.boolean().optional().describe("Skip actionability checks"),
+      position: positionSchema,
       ...timeoutField,
       ...sessionTargetField,
     },
@@ -651,6 +659,7 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
       const { locator, selector } = await locate(page, p.selector);
       await pointerActionFailingFastWhenCovered(locator, "hover", selector, {
         force: p.force,
+        position: p.position,
         timeout: p.timeout,
       });
       return ok(`Hovered ${p.selector}${frameNote(p.selector, selector)}`);
@@ -683,23 +692,39 @@ export const interactionPrimitives: Record<string, PrimitiveDef> = {
 
   drag: {
     description:
-      "Drag one element onto another. With human_behavior the pointer shifts a little while gripping, wobbles and sometimes " +
-      "hesitates along the way, and settles before releasing.",
+      "Drag an element onto another element, onto a point inside one (to_position), or by a px offset (by), e.g. a slider " +
+      "handle or a slider puzzle piece. Give to_selector or by. With human_behavior the pointer shifts a little while gripping, " +
+      "wobbles and sometimes hesitates along the way, and settles before releasing; a drag along one axis stays close to the line.",
     schema: {
       from_selector: z.string(),
-      to_selector: z.string(),
+      to_selector: z.string().optional().describe("Element to drop on"),
+      to_position: z.object({ x: z.number(), y: z.number() }).optional().describe(
+        "Drop at this px offset from to_selector's top-left instead of near its middle",
+      ),
+      by: z.object({ x: z.number(), y: z.number() }).optional().describe(
+        "Drop this many px from where the drag grabs from_selector, e.g. {x: 137, y: 0} to slide a handle right",
+      ),
       ...timeoutField,
       ...sessionTargetField,
     },
-    handler: async (p) => withSessionPage(p,async (page) => {
-      const from = await locate(page, p.from_selector);
-      const to = await locate(page, p.to_selector);
-      await drag(from.locator, to.locator, p.timeout);
-      return ok(
-        `Dragged ${p.from_selector} → ${p.to_selector}` +
-          frameNote(p.from_selector, from.selector) + frameNote(p.to_selector, to.selector),
-      );
-    }),
+    handler: async (p) => {
+      if (!p.to_selector === !p.by) return err("Give to_selector or by, not both.");
+      if (p.to_position && !p.to_selector) return err("to_position needs to_selector.");
+      return withSessionPage(p, async (page) => {
+        const from = await locate(page, p.from_selector);
+        if (p.by) {
+          await drag(from.locator, { by: p.by }, p.timeout);
+          return ok(`Dragged ${p.from_selector} by (${p.by.x}, ${p.by.y})${frameNote(p.from_selector, from.selector)}`);
+        }
+        const to = await locate(page, p.to_selector);
+        await drag(from.locator, { to: to.locator, position: p.to_position }, p.timeout);
+        return ok(
+          `Dragged ${p.from_selector} → ${p.to_selector}` +
+            (p.to_position ? ` at (${p.to_position.x}, ${p.to_position.y})` : "") +
+            frameNote(p.from_selector, from.selector) + frameNote(p.to_selector, to.selector),
+        );
+      });
+    },
   },
 
   select_option: {
@@ -1261,7 +1286,7 @@ export const capturePrimitives: Record<string, PrimitiveDef> = {
       if (p.selector) {
         const target = (await locate(page, p.selector)).locator.first();
         settle = await settleElementForCapture(target);
-        buf = await target.screenshot({ type: "png" });
+        buf = (await captureElement(target)).png;
       } else {
         settle = await settlePageForCapture(page, { scrollThrough: p.full_page === true });
         buf = await page.screenshot({ type: "png", fullPage: p.full_page === true });

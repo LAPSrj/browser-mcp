@@ -5,6 +5,7 @@ import type {
   PluginConfigSchema,
 } from "../types.js";
 import { actionSchema, actionsDesc, useSchemaField, browserStackFields } from "../../utils/schemas.js";
+import { BACKGROUND_PATTERN, BACKGROUND_DESC } from "../../utils/flatten-alpha.js";
 import { designCompareTool } from "./tools/design-compare.js";
 import { designAuditTool } from "./tools/design-audit.js";
 
@@ -167,6 +168,7 @@ const designComparePlugin: ScreenshotPlugin = {
           .number()
           .optional()
           .describe("Per-pixel threshold 0-1; overrides diffMode"),
+        background: z.string().regex(BACKGROUND_PATTERN).optional().describe(BACKGROUND_DESC),
         actions: z
           .array(actionSchema)
           .optional()

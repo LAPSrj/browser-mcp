@@ -4,11 +4,20 @@ import { z } from "zod";
 // tools (src/plugins/*/index.ts). Keeping them in one place keeps the
 // `actions[]` surface + `use` param identical across every entry point.
 
+export const positionSchema = z
+  .object({ x: z.number(), y: z.number() })
+  .optional()
+  .describe(
+    "px from the element's top-left corner inside its border. Default: the middle of the part no ancestor clips. " +
+      "Use it to aim at a part another element doesn't cover",
+  );
+
 // Every action and its fields are listed here in prose; the JSON schema
 // clients see is one loose object per step (see actionSchema).
 export const actionsDesc =
   "Steps run on the page after load, in order. Each step is {action, ...fields}: " +
-  "click/hover {selector, force? (skip actionability checks)}, type {selector, text}, select {selector, value}, " +
+  "click/hover {selector, force? (skip actionability checks), position? {x, y} (px from the element's top-left inside its border; " +
+  "default the middle of the part no ancestor clips)}, type {selector, text}, select {selector, value}, " +
   "scroll_to {selector}, wait_for_selector {selector}, wait {ms}, " +
   "evaluate {script} (runs in an async function and discards the return value, so use evaluate_script to get it), " +
   "assert_visible/assert_hidden {selector, timeout? (ms, default 3000)}, " +
@@ -27,6 +36,7 @@ export const coreActionSchema = z.discriminatedUnion("action", [
     optional: z.boolean().optional(),
     timeout: z.number().optional(),
     force: z.boolean().optional().describe("Skip actionability checks"),
+    position: positionSchema,
   }),
   z.object({
     action: z.literal("type"),
@@ -88,6 +98,7 @@ export const coreActionSchema = z.discriminatedUnion("action", [
     optional: z.boolean().optional(),
     timeout: z.number().optional(),
     force: z.boolean().optional().describe("Skip actionability checks"),
+    position: positionSchema,
   }),
   z.object({
     action: z.literal("select"),

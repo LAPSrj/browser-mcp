@@ -2,6 +2,8 @@ import type { AnyAction } from "../../../utils/actions.js";
 import { runActions, formatActionStop, formatAssertions } from "../../../utils/actions.js";
 import { launchSession, closeSession, pickBrowserStack, type BrowserStackTarget, type BrowserName } from "../../../utils/browser.js";
 import { navigateTo } from "../../../utils/navigate.js";
+import { formatDiagnostic } from "../../../utils/page-diagnostics.js";
+import { watchFonts, type FontIssues } from "../../../utils/settle-element.js";
 
 // ---------------------------------------------------------------------------
 // Input types
@@ -143,6 +145,8 @@ interface CompareResult {
     layoutChecks?: number;
     layoutPassed?: number;
     layoutFailed?: number;
+    /** Font faces the page asked for and didn't load. Sizes of text set in them are a fallback font's. */
+    fontsNotLoaded?: FontIssues;
   };
   elements: ElementResult[];
   layout?: LayoutResult;
@@ -260,7 +264,11 @@ export async function designCompareTool(params: DesignCompareParams) {
   });
 
   try {
-    await navigateTo(session.page, url);
+    const fonts = watchFonts(session.page);
+    const nav = await navigateTo(session.page, url);
+    if (nav.diagnostic?.type === "browser-error") {
+      return { content: [{ type: "text", text: formatDiagnostic(nav.diagnostic) }], isError: true };
+    }
 
     if (freezeAnimations) {
       await session.page.evaluate(() => {
@@ -277,6 +285,8 @@ export async function designCompareTool(params: DesignCompareParams) {
       if (stoppedAt) actionStopMsg = formatActionStop(stoppedAt);
       assertionsMsg = formatAssertions(assertions);
     }
+
+    const fontsNotLoaded = await fonts.settle();
 
     // ---- Batch-extract element styles, bounding boxes, and pseudo-elements ----
     const selectors = elements.map((el) => el.selector);
@@ -369,10 +379,12 @@ export async function designCompareTool(params: DesignCompareParams) {
           for (const prop of fontProps) {
             if (propertyLists[i].includes(prop)) {
               const actualFamily = computed.getPropertyValue("font-family");
-              const fontSize = computed.getPropertyValue("font-size");
+              // Style and weight pick the face the element renders with; size and family alone test the regular face.
+              const face = `${computed.getPropertyValue("font-style")} ${computed.getPropertyValue("font-weight")} ${computed.getPropertyValue("font-size")}`;
+              const text = el.textContent?.trim() || " ";
               const families = actualFamily.split(",").map((f: string) => f.trim().replace(/^["']|["']$/g, ""));
               for (const family of families) {
-                const loaded = document.fonts.check(`${fontSize} "${family}"`);
+                const loaded = document.fonts.check(`${face} "${family}"`, text);
                 if (!loaded) {
                   fontChecks.push({ property: prop, font: family, loaded: false });
                 }
@@ -736,6 +748,7 @@ export async function designCompareTool(params: DesignCompareParams) {
       totalProperties,
       matches: totalMatches,
       mismatches: totalMismatches,
+      ...(fontsNotLoaded ? { fontsNotLoaded } : {}),
     };
 
     const summary = layoutChecks > 0
