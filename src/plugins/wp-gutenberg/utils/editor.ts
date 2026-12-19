@@ -1,5 +1,6 @@
 import type { Page, Frame } from "playwright";
 import type { WpSite, WpSites } from "../../wp/sites.js";
+import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
 
 /**
  * Wait for the Gutenberg block editor to be fully loaded and interactive.
@@ -222,6 +223,23 @@ export async function getEditorFrame(page: Page): Promise<Page | Frame> {
     if (frame) return frame;
   }
   return page;
+}
+
+/**
+ * Wait until the editor page and its editor-canvas iframe have no running
+ * animation or image load, for a viewport capture of the editor. Returns a
+ * warning for each that hadn't settled by the timeout.
+ */
+export async function settleEditorForCapture(page: Page): Promise<string[]> {
+  const warnings: string[] = [];
+  const top = await settlePageForCapture(page, { scrollThrough: false });
+  if (!top.settled) warnings.push(formatSettleWarning(top, "The editor"));
+  const canvas = await getEditorFrame(page);
+  if (canvas !== page) {
+    const c = await settlePageForCapture(canvas, { scrollThrough: false });
+    if (!c.settled) warnings.push(formatSettleWarning(c, "The editor canvas"));
+  }
+  return warnings;
 }
 
 /**

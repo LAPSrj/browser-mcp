@@ -107,6 +107,8 @@ export function createScreenshotBlockHandler(
         let screenshotBuffer: Buffer;
         try {
           await blockElement.waitFor({ state: "visible", timeout: 5000 });
+          const settle = await settleElementForCapture(blockElement);
+          if (!settle.settled) content.push({ type: "text", text: formatSettleWarning(settle, "The editor block") });
           screenshotBuffer = (await captureElement(blockElement)).png;
         } catch {
           screenshotBuffer = await resolved.page.screenshot({ type: "png" });

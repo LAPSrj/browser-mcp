@@ -121,10 +121,11 @@ export async function screenshotTool(params: ScreenshotParams) {
             if (clipped) {
               const clipX = startX ?? 0;
               const clipY = startY ?? 0;
-              const clipWidth = (endX ?? vp.width) - clipX;
-              const clipHeight = (endY ?? vp.height) - clipY;
-              screenshotOptions.clip = { x: clipX, y: clipY, width: clipWidth, height: clipHeight };
-              screenshotOptions.fullPage = false;
+              const bottom = endY ?? await session.page.evaluate(() =>
+                Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0));
+              screenshotOptions.clip = { x: clipX, y: clipY, width: (endX ?? vp.width) - clipX, height: bottom - clipY };
+              // A full-page clip is measured from the page's top-left, whatever the scroll position.
+              screenshotOptions.fullPage = true;
             }
 
             const screenshotBuffer = await session.page.screenshot(screenshotOptions);

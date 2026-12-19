@@ -14,6 +14,7 @@ import { findDiffClusters } from "../../../utils/diff-clusters.js";
 import { clusterShiftRadius, findBestShift, groupSimilarShifts, type BBox } from "../../../utils/diff-shift.js";
 import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 import type { CompareMode } from "./visual-diff.js";
+import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
 
 export interface AlignElementsParams extends BrowserStackTarget {
   background?: string;
@@ -146,6 +147,8 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
       await session.page.waitForTimeout(delay);
     }
 
+    const settle = await settlePageForCapture(session.page, { scrollThrough: false });
+    const settleWarning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
     const initialBuffer = await session.page.screenshot({ type: "png" });
     const initialImg = PNG.sync.read(initialBuffer);
 
@@ -333,6 +336,7 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
 
     // Apply transforms.
     let alignedBuffer: Buffer | undefined;
+    let alignedSettleWarning: string | undefined;
     if (applyTransform) {
       const elementTransforms = results
         .filter((r) => r.classification === "translation" && (r.delta.x !== 0 || r.delta.y !== 0))
@@ -340,9 +344,9 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
 
       if (elementTransforms.length > 0 || parentTransforms.length > 0) {
         await applyTransforms(session.page, [...parentTransforms, ...elementTransforms], DATA_ATTR);
-        // Wait one frame so the rasteriser commits the transforms before
-        // we re-screenshot.
-        await session.page.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+        // An element with a transition on transform animates the shift.
+        const alignedSettle = await settlePageForCapture(session.page, { scrollThrough: false });
+        if (!alignedSettle.settled) alignedSettleWarning = formatSettleWarning(alignedSettle, "The aligned page");
         alignedBuffer = await session.page.screenshot({ type: "png" });
       }
     }
@@ -399,6 +403,8 @@ export async function alignElementsTool(rawParams: AlignElementsParams) {
     const content: Array<{ type: string; text: string }> = [];
     if (actionStopMsg) content.push({ type: "text", text: actionStopMsg });
     if (assertionsMsg) content.push({ type: "text", text: assertionsMsg });
+    if (settleWarning) content.push({ type: "text", text: settleWarning });
+    if (alignedSettleWarning) content.push({ type: "text", text: alignedSettleWarning });
 
     const summaryLines: string[] = [
       `align_elements result:`,

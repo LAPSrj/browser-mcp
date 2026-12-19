@@ -295,6 +295,7 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
     "multi_screenshot",
     "Screenshot a URL in several browsers and viewports in one call. Each runs in a one-shot browser with no cookies, login or other state. " +
       "Use screenshot({session_id}) for a page in a session, and element_screenshot for one element. " +
+      "A full-page or clipped capture first scrolls the page to the bottom and back, so scroll-revealed content shows. " +
       "Fails if the page can't load (TLS, DNS, refused, HTTP 5xx).",
     {
       url: z.string().describe(urlDescription),
@@ -321,10 +322,10 @@ export function createServer(config: ServerConfig = {}, registry?: PluginRegistr
       useBrowserStack: z.boolean().optional().describe("Default false"),
       ...browserStackFields,
       delay: z.number().optional().describe("Extra ms before capture (default 0)"),
-      startY: z.number().optional().describe("Clip top, px from page top"),
-      endY: z.number().optional().describe("Clip bottom, px from page top"),
-      startX: z.number().optional().describe("Clip left, px (default 0). Center crop of width W: (viewport.width - W) / 2"),
-      endX: z.number().optional().describe("Clip right, px (default viewport width)"),
+      startY: z.number().optional().describe("Clip top, px from page top (default 0)"),
+      endY: z.number().optional().describe("Clip bottom, px from page top (default page bottom)"),
+      startX: z.number().optional().describe("Clip left, px from page left (default 0). Center crop of width W: (viewport.width - W) / 2"),
+      endX: z.number().optional().describe("Clip right, px from page left (default viewport width)"),
       ...useSchemaField,
     },
     async (params) => screenshotTool(resolveParams(params)) as any,

@@ -14,6 +14,7 @@ import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { cropPng } from "../../../utils/png-crop.js";
 import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
 import type { CompareMode } from "./visual-diff.js";
+import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
 
 export interface CompareElementParams extends BrowserStackTarget {
   background?: string;
@@ -124,6 +125,8 @@ export async function compareElementTool(rawParams: CompareElementParams) {
 
     const element = session.page.locator(selector);
     await element.waitFor({ state: "visible", timeout: 10000 });
+    const settle = await settlePageForCapture(session.page, { scrollThrough: false });
+    const settleWarning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
     const box = await element.boundingBox();
 
     if (!box) {
@@ -374,6 +377,7 @@ export async function compareElementTool(rawParams: CompareElementParams) {
     if (assertionsMsg) {
       content.push({ type: "text", text: assertionsMsg });
     }
+    if (settleWarning) content.push({ type: "text", text: settleWarning });
     if (intersectApplied && !summaryOnly) {
       content.push({ type: "text", text: intersectApplied });
     }

@@ -3,7 +3,7 @@ import type { ConsoleMessage } from "playwright";
 import type { CoreUtils, ToolResponse } from "../../types.js";
 import { siteAuthHook, assertCanWrite, type WpSites } from "../../wp/sites.js";
 import { resolveToolSite } from "../utils/site.js";
-import { navigateToEditor, waitForBlockType, getEditorFrame, checkEditorError } from "../utils/editor.js";
+import { navigateToEditor, waitForBlockType, getEditorFrame, checkEditorError, settleEditorForCapture } from "../utils/editor.js";
 import { insertBlock, getBlocks, getBlockInfoById, getPostContentClientId, isBlockRegistered, savePost } from "../utils/wp-data.js";
 import { resolveGutenbergSession } from "../utils/session.js";
 
@@ -151,6 +151,7 @@ export function createInsertBlockHandler(
 
       // Take screenshot if requested
       if (screenshot) {
+        for (const w of await settleEditorForCapture(resolved.page)) content.push({ type: "text", text: w });
         const screenshotBuffer = await resolved.page.screenshot({ type: "png" });
         const filename = core.generateFilename({
           prefix: "gutenberg-insert",

@@ -12,6 +12,7 @@ import { collectMaskRegions, applyMask, computeMaskCoverage, type IgnoreElement,
 import { findDiffClusters, formatClusters, formatClustersCompact } from "../../../utils/diff-clusters.js";
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { flattenPair, describeTransparency } from "../../../utils/flatten-alpha.js";
+import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
 import type { CompareMode } from "./visual-diff.js";
 
 export interface CompareScreenshotParams extends BrowserStackTarget {
@@ -106,6 +107,9 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
       await session.page.waitForTimeout(delay);
     }
 
+    const settle = await settlePageForCapture(session.page, { scrollThrough: false });
+    const settleWarning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
+
     const screenshotOptions: Record<string, unknown> = { type: "png" };
 
     if (startY !== undefined || endY !== undefined || startX !== undefined || endX !== undefined) {
@@ -136,6 +140,7 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
       if (actionStopMsg) {
         content.push({ type: "text", text: actionStopMsg });
       }
+      if (settleWarning) content.push({ type: "text", text: settleWarning });
       content.push({
         type: "text",
         text: [
@@ -214,6 +219,7 @@ export async function compareScreenshotTool(rawParams: CompareScreenshotParams) 
     if (assertionsMsg) {
       content.push({ type: "text", text: assertionsMsg });
     }
+    if (settleWarning) content.push({ type: "text", text: settleWarning });
     if (summaryOnly) {
       content.push({
         type: "text",

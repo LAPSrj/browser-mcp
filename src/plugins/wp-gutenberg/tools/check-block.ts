@@ -3,7 +3,7 @@ import type { ConsoleMessage } from "playwright";
 import type { CoreUtils, ToolResponse } from "../../types.js";
 import { siteAuthHook, assertCanWrite, type WpSites } from "../../wp/sites.js";
 import { resolveToolSite } from "../utils/site.js";
-import { navigateToEditor, waitForBlockType, checkEditorError, editorReturn } from "../utils/editor.js";
+import { navigateToEditor, waitForBlockType, checkEditorError, editorReturn, settleEditorForCapture } from "../utils/editor.js";
 import {
   insertBlock, getBlockInfoById, getPostContentClientId, isBlockRegistered,
   savePost, editPostStatus, getBlockFrontendHints,
@@ -11,6 +11,7 @@ import {
 import { findBlockOnFrontend } from "../utils/frontend-locator.js";
 import { walkAccessibilityTree } from "../../../utils/a11y-walker.js";
 import { resolveGutenbergSession } from "../utils/session.js";
+import { settlePageForCapture, formatSettleWarning } from "../../../utils/settle-element.js";
 
 /**
  * Comprehensive block validation tool. Inserts a block, checks registration,
@@ -129,6 +130,8 @@ export function createCheckBlockHandler(
       results.block_attributes = inserted?.attributes;
 
       // 5. Editor screenshot
+      const editorSettle = await settleEditorForCapture(resolved.page);
+      if (editorSettle.length > 0) results.editor_settle_warning = editorSettle.join(" ");
       const editorBuffer = await resolved.page.screenshot({ type: "png" });
       const editorFilename = core.generateFilename({
         prefix: "gutenberg-check-editor",
@@ -161,6 +164,8 @@ export function createCheckBlockHandler(
         await core.navigateTo(resolved.page, postInfo.link);
 
         // Frontend screenshot
+        const settle = await settlePageForCapture(resolved.page, { scrollThrough: true });
+        if (!settle.settled) results.frontend_settle_warning = formatSettleWarning(settle, "The frontend page");
         const frontendBuffer = await resolved.page.screenshot({ type: "png", fullPage: true });
         const frontendFilename = core.generateFilename({
           prefix: "gutenberg-check-frontend",

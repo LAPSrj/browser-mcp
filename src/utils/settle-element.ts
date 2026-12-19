@@ -1,4 +1,4 @@
-import type { Locator, Page } from "playwright";
+import type { Frame, Locator, Page } from "playwright";
 
 export interface SettleResult {
   /** True when the element had no running finite animation before the timeout. */
@@ -75,7 +75,7 @@ export async function settleElementForCapture(
 }
 
 /**
- * Get a whole page ready for a screenshot. With `scrollThrough` (full-page and
+ * Get a whole page, or the document of one iframe, ready for a screenshot. With `scrollThrough` (full-page and
  * clipped captures, which show content below the viewport), scroll the
  * document from top to bottom with behavior "instant" so scroll-reveal
  * observers and lazy images fire everywhere, then go back to the starting
@@ -85,7 +85,7 @@ export async function settleElementForCapture(
  * Returns settled: false at the timeout instead of throwing.
  */
 export async function settlePageForCapture(
-  page: Page,
+  page: Page | Frame,
   opts: { scrollThrough: boolean; timeoutMs?: number },
 ): Promise<SettleResult> {
   const timeoutMs = opts.timeoutMs ?? 8000;

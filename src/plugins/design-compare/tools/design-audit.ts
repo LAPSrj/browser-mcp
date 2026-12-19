@@ -12,7 +12,14 @@ import { findDiffClusters, type DiffCluster, type ElementHint } from "../../../u
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { captureElement } from "../../../utils/element-capture.js";
 import { formatDiagnostic } from "../../../utils/page-diagnostics.js";
-import { watchFonts, formatFontIssues, type FontIssues } from "../../../utils/settle-element.js";
+import {
+  watchFonts,
+  formatFontIssues,
+  settleElementForCapture,
+  settlePageForCapture,
+  formatSettleWarning,
+  type FontIssues,
+} from "../../../utils/settle-element.js";
 import { flattenPair, type FlattenReport } from "../../../utils/flatten-alpha.js";
 import type {
   DesignCompareElement,
@@ -152,6 +159,8 @@ interface AuditResult {
     visualDiffMatch: boolean;
     /** Font faces a page asked for and didn't load. The visual diff then compares a fallback font. */
     fontsNotLoaded?: { live?: FontIssues; reference?: FontIssues };
+    /** Captures taken while animations or image loads were still running, so they may show a mid-animation frame. */
+    notSettled?: string[];
     /** Translucent pixels made opaque before the diff: `a` is the live capture, `b` the reference. */
     transparency?: FlattenReport;
     explainedClusters: number;
@@ -310,6 +319,15 @@ export async function designAuditTool(params: DesignAuditParams) {
     }
 
     const liveFonts = await fonts.settle();
+
+    // Before styles are read or the root captured, so a scroll-revealed root
+    // isn't measured at opacity 0 or caught mid-fade. A missing root is reported below.
+    const notSettled: string[] = [];
+    const root = session.page.locator(rootSelector).first();
+    if (await root.count().catch(() => 0) > 0) {
+      const settle = await settleElementForCapture(root);
+      if (!settle.settled) notSettled.push(formatSettleWarning(settle, "The root element"));
+    }
 
     // ==== PHASE 1: Design Compare (deterministic CSS checks) ====
 
@@ -737,6 +755,8 @@ export async function designAuditTool(params: DesignAuditParams) {
         const referenceFonts = await refFonts.settle();
         if (referenceFonts) fontsNotLoaded.reference = referenceFonts;
         if (referenceFonts?.pending.length) return noVisualDiff(formatFontIssues(referenceFonts, "The reference page"));
+        const refSettle = await settlePageForCapture(refSession.page, { scrollThrough: true });
+        if (!refSettle.settled) notSettled.push(formatSettleWarning(refSettle, "The reference page"));
         refBuffer = Buffer.from(await refSession.page.screenshot({ type: "png", fullPage: true }));
       } finally {
         await closeSession(refSession);
@@ -963,6 +983,7 @@ export async function designAuditTool(params: DesignAuditParams) {
         visualDiffScore: visualScore,
         visualDiffMatch: diffPercentage <= 5,
         ...(fontsNotLoaded.live || fontsNotLoaded.reference ? { fontsNotLoaded } : {}),
+        ...(notSettled.length > 0 ? { notSettled } : {}),
         ...(transparency.a.pixels > 0 || transparency.b.pixels > 0 ? { transparency } : {}),
         explainedClusters,
         excludedClusters,
@@ -1022,6 +1043,7 @@ function summarizeAudit(
   }
   if (s.fontsNotLoaded?.live) parts.push(`fonts not loaded on the page: ${s.fontsNotLoaded.live.failed.length}`);
   if (s.fontsNotLoaded?.reference) parts.push(`fonts not loaded on the reference page: ${s.fontsNotLoaded.reference.failed.length}`);
+  for (const w of s.notSettled ?? []) parts.push(w.replace(/\.$/, ""));
   if (s.transparency) {
     const backdrop = s.transparency.background ?? "the other image's pixels";
     if (s.transparency.b.pixels > 0) parts.push(`reference had ${s.transparency.b.pixels} translucent pixels, compared over ${backdrop}`);

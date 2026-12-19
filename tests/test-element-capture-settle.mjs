@@ -20,6 +20,14 @@
  *      A lazy image inside a hidden element (like the WP admin bar avatar)
  *      never loads and must not hold the wait.
  *   6. An infinite animation doesn't hold the capture until the timeout.
+ *   7. multi_screenshot's clip is measured from the page top, whatever the
+ *      actions' scroll position, and shows the revealed cards below the fold.
+ *   8. design_audit, compare_element and compare_screenshot score the cards
+ *      once their reveal has finished, not mid-fade.
+ *   9. align_elements captures an element with a transform transition after
+ *      the transition has finished.
+ *  10. The wait covers an iframe's document when given its frame, which the
+ *      editor captures use for the editor canvas.
  *
  * Usage: node tests/test-element-capture-settle.mjs
  */
@@ -39,7 +47,11 @@ const { elementScreenshotTool } = await load("core/element-screenshot.js");
 const { screenshotTool } = await load("core/screenshot.js");
 const { capturePrimitives } = await load("core/primitives.js");
 const { sessionManager } = await load("core/sessions.js");
-const { settleElementForCapture } = await load("utils/settle-element.js");
+const { settleElementForCapture, settlePageForCapture } = await load("utils/settle-element.js");
+const { alignElementsTool } = await load("plugins/dev/tools/align-elements.js");
+const { designAuditTool } = await load("plugins/design-compare/tools/design-audit.js");
+const { compareElementTool } = await load("plugins/dev/tools/compare-element.js");
+const { compareScreenshotTool } = await load("plugins/dev/tools/compare-screenshot.js");
 
 let passed = 0;
 let failed = 0;
@@ -87,11 +99,22 @@ const HTML = `<!doctype html><html><head><style>
   </script>
 </body></html>`;
 
+// A red box 12px right of where the reference has it, with a transition on transform.
+const ALIGN_HTML = `<!doctype html><html><head><style>
+  body { margin: 0; background: #fff; }
+  #box { position: absolute; left: 112px; top: 100px; width: 100px; height: 100px; background: rgb(220, 20, 20); transition: transform 600ms linear; }
+</style></head><body><main><div id="box"></div></main></body></html>`;
+
+// An iframe whose box fades in over 800ms after load.
+const FRAME_HTML = `<!doctype html><html><body style="margin:0">
+  <iframe style="width:300px;height:200px;border:0" srcdoc="${`<style>#fade{width:100px;height:100px;background:red;opacity:0;transition:opacity 800ms linear}#fade.in{opacity:1}</style><div id='fade'></div><script>requestAnimationFrame(()=>requestAnimationFrame(()=>document.getElementById('fade').classList.add('in')))</script>`.replace(/"/g, "&quot;")}"></iframe>
+</body></html>`;
+
 const server = http.createServer((req, res) => {
   // Never answers, so the hidden lazy image would stay incomplete for good.
   if (req.url === "/never.png") return;
   res.writeHead(200, { "content-type": "text/html" });
-  res.end(HTML);
+  res.end(req.url === "/align" ? ALIGN_HTML : req.url === "/frame" ? FRAME_HTML : HTML);
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const url = `http://127.0.0.1:${server.address().port}/`;
@@ -211,6 +234,83 @@ try {
     assert(r.waitedMs < 2000, "the spinner didn't hold the wait", `${r.waitedMs} ms`);
     const png = PNG.sync.read(await loc.screenshot({ type: "png" }));
     assert(isRed(png, 100, 50), "the revealed card is shown");
+    await browser.close();
+  }
+
+  // #row sits at page y 1500-1600, x 0-600; the page is 8700px tall.
+  const savedPath = (res) => res.content.filter((c) => c.type === "text").map((c) => c.text).join("\n")
+    .match(/\S+screenshot_chromium_\S+?\.png/)?.[0];
+  const instantScroll = (y) => ({ action: "evaluate", script: `window.scrollTo({ top: ${y}, behavior: "instant" })` });
+
+  console.log("\n7. multi_screenshot clip, measured from the page top");
+  {
+    const atTop = await screenshotTool({ url, startY: 1500, endY: 1600, endX: 600, outputDir: outDir });
+    const top = savedPath(atTop) && PNG.sync.read(await fs.readFile(savedPath(atTop)));
+    assert(top && top.width === 600 && top.height === 100, "the clip is 600x100", top && `${top.width}x${top.height}`);
+    assert(top && rowCardsRed(top).every(Boolean), "the clip below the fold shows every revealed card", top && JSON.stringify(rowCardsRed(top)));
+
+    const scrolled = await screenshotTool({ url, actions: [instantScroll(4000)], startY: 1500, endY: 1600, endX: 600, outputDir: outDir });
+    const s = savedPath(scrolled) && PNG.sync.read(await fs.readFile(savedPath(scrolled)));
+    assert(s && rowCardsRed(s).every(Boolean), "the same clip after the actions scroll to 4000 still shows the row", s && JSON.stringify(rowCardsRed(s)));
+
+    const toBottom = await screenshotTool({ url, startY: 8600, outputDir: outDir });
+    const b = savedPath(toBottom) && PNG.sync.read(await fs.readFile(savedPath(toBottom)));
+    assert(b && b.height === 100, "a clip with only startY ends at the page bottom", b ? `height ${b.height}` : JSON.stringify(toBottom.content).slice(0, 200));
+  }
+
+  console.log("\n8. Diff tools score the cards after their reveal");
+  {
+    const solid = (w, h, red) => {
+      const png = new PNG({ width: w, height: h });
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const r = red(x, y);
+        png.data[i] = r ? 220 : 255; png.data[i + 1] = r ? 20 : 255; png.data[i + 2] = r ? 20 : 255; png.data[i + 3] = 255;
+      }
+      return PNG.sync.write(png);
+    };
+    const rowRef = path.join(outDir, "row-ref.png");
+    await fs.writeFile(rowRef, solid(600, 100, () => true));
+    // The viewport after scrolling to 1400: the row at y 100-200.
+    const viewRef = path.join(outDir, "view-ref.png");
+    await fs.writeFile(viewRef, solid(1280, 720, (x, y) => x < 600 && y >= 100 && y < 200));
+
+    const audit = await designAuditTool({
+      url, referenceImage: rowRef, rootSelector: "#row", elements: [], viewport: { width: 1280, height: 720 }, outputDir: outDir,
+    });
+    const result = JSON.parse(audit.content.find((c) => c.text.startsWith("{")).text);
+    assert(result.summary.visualDiffScore === 1, "design_audit scores the revealed row 1", `score ${result.summary.visualDiffScore}`);
+    assert(!result.summary.notSettled, "design_audit has no unsettled warning", JSON.stringify(result.summary.notSettled));
+
+    const diffOf = (res) => Number(res.content.map((c) => c.text).join("\n").match(/Diff: ([\d.]+)%/)?.[1]);
+    const el = await compareElementTool({ url, referenceImage: viewRef, selector: "#row", actions: [instantScroll(1400)], outputDir: outDir });
+    assert(diffOf(el) === 0, "compare_element finds no difference", `diff ${diffOf(el)}%`);
+    const shot = await compareScreenshotTool({ url, referenceImage: viewRef, actions: [instantScroll(1400)], outputDir: outDir });
+    assert(diffOf(shot) === 0, "compare_screenshot finds no difference", `diff ${diffOf(shot)}%`);
+
+    console.log("\n9. align_elements captures the shift after its transition");
+    const alignRef = path.join(outDir, "align-ref.png");
+    await fs.writeFile(alignRef, solid(400, 300, (x, y) => x >= 100 && x < 200 && y >= 100 && y < 200));
+    const aligned = await alignElementsTool({
+      url: `${url}align`, referenceImage: alignRef, selectors: ["#box"], outputDir: outDir, mode: "precise",
+    });
+    const alignText = aligned.content.map((c) => c.text).join("\n");
+    const alignedPct = Number(alignText.match(/Aligned diff: ([\d.]+)%/)?.[1]);
+    assert(alignedPct === 0, "the aligned capture matches the reference", alignText.match(/Baseline diff:[^\n]*/)?.[0]);
+  }
+
+  console.log("\n10. Waiting on an iframe's document");
+  {
+    const browser = await chromium.launch();
+    const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+    await page.goto(`${url}frame`);
+    const frame = page.frames()[1];
+    const opacity = () => frame.evaluate(() => getComputedStyle(document.getElementById("fade")).opacity);
+    await frame.waitForFunction(() => document.getElementById("fade").classList.contains("in"));
+    await settlePageForCapture(page, { scrollThrough: false });
+    assert(Number(await opacity()) < 1, "waiting on the top page doesn't wait for the iframe's fade (the bug)", `opacity ${await opacity()}`);
+    const r = await settlePageForCapture(frame, { scrollThrough: false });
+    assert(r.settled && (await opacity()) === "1", "waiting on the iframe ends after its fade", `opacity ${await opacity()}`);
     await browser.close();
   }
 } finally {
