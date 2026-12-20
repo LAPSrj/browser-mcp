@@ -497,12 +497,15 @@ export interface IgnoredBlockCount {
  * The editor HTML must come from markEditorBlockNames(). Each such block
  * under the root becomes <ignored-block name="…"> on both sides, holding the
  * outermost blocks from `namespaces` that were inside it, which are compared
- * as usual. The frontend has no block markers, so its counterpart is the
- * element at the same position (same tag), and a kept inner block's
- * counterpart is the matching wrapper inside it (same tag and default class
- * wp-block-…, else same tag and class list), counted in order per name. An
- * editor block without a counterpart still becomes a marker, so the frontend
- * markup it should have matched shows as a difference.
+ * as usual. The frontend has no block markers, and a block can save no
+ * wrapper or several elements, so each element's children are aligned with
+ * their frontend counterparts' children, matching every node that isn't an
+ * ignored block (same tag and default class wp-block-…, else same tag and
+ * class list, or the same text). The frontend nodes between two matched
+ * nodes are the output of the ignored blocks between them in the editor. A
+ * kept inner block's counterpart is the matching element in that output,
+ * counted in order per name. When that output is empty, only the editor gets
+ * markers, so the missing blocks show as a difference.
  */
 export async function ignoreOtherNamespaces(
   page: Page,
@@ -533,7 +536,7 @@ export async function ignoreOtherNamespaces(
       return m;
     };
     // Keep only elements with no ancestor in the list below `within`.
-    const outermost = (els: Element[], within: Element): Element[] =>
+    const outermost = (els: Element[], within: Element | null): Element[] =>
       els.filter((el) => {
         for (let a = el.parentElement; a && a !== within; a = a.parentElement) {
           if (els.includes(a)) return false;
@@ -543,46 +546,109 @@ export async function ignoreOtherNamespaces(
     // Gutenberg's getBlockDefaultClassName().
     const defaultClass = (name: string): string =>
       `wp-block-${name.replace(/^core\//, "").replace("/", "-")}`;
+    const classSet = (el: Element): string =>
+      Array.from(el.classList).sort().join(" ");
+    const isElement = (n: Node): n is Element => n.nodeType === Node.ELEMENT_NODE;
+    const isBlank = (n: Node): boolean =>
+      n.nodeType === Node.TEXT_NODE && !(n.textContent ?? "").trim();
+    const isIgnoredBlock = (n: Node): n is Element =>
+      isElement(n) && nameOf(n) !== null && !isOwnedBlock(n);
 
-    const counterpartsIn = (f: Element, kept: Element[]): (Element | null)[] => {
-      const all = Array.from(f.querySelectorAll("*"));
+    // A kept block matches by its default class when it has one; any other
+    // element matches by its class list.
+    const sameElement = (e: Element, f: Element): boolean => {
+      if (e.tagName !== f.tagName) return false;
+      const name = nameOf(e);
+      const cls = name === null ? null : defaultClass(name);
+      return cls !== null && e.classList.contains(cls)
+        ? f.classList.contains(cls)
+        : classSet(e) === classSet(f);
+    };
+    const sameNode = (e: Node, f: Node): boolean =>
+      isElement(e)
+        ? isElement(f) && sameElement(e, f)
+        : e.nodeType === Node.TEXT_NODE && f.nodeType === Node.TEXT_NODE && e.textContent === f.textContent;
+
+    // Longest common subsequence, so a missing or extra node on one side
+    // doesn't shift the pairing of the nodes after it.
+    const align = (es: ChildNode[], fs: ChildNode[]): Map<ChildNode, ChildNode> => {
+      const len = Array.from({ length: es.length + 1 }, () => new Array<number>(fs.length + 1).fill(0));
+      for (let i = es.length - 1; i >= 0; i--) {
+        for (let j = fs.length - 1; j >= 0; j--) {
+          len[i][j] = sameNode(es[i], fs[j]) ? len[i + 1][j + 1] + 1 : Math.max(len[i + 1][j], len[i][j + 1]);
+        }
+      }
+      const pairs = new Map<ChildNode, ChildNode>();
+      for (let i = 0, j = 0; i < es.length && j < fs.length;) {
+        if (sameNode(es[i], fs[j])) pairs.set(es[i++], fs[j++]);
+        else if (len[i + 1][j] >= len[i][j + 1]) i++;
+        else j++;
+      }
+      return pairs;
+    };
+
+    const counterpartsIn = (roots: Element[], within: Element | null, kept: Element[]): (Element | null)[] => {
+      const all = roots.flatMap((r) => [r, ...Array.from(r.querySelectorAll("*"))]);
       const nth = new Map<string, number>();
       return kept.map((k) => {
         const name = nameOf(k)!;
-        const cls = defaultClass(name);
-        const matches = k.classList.contains(cls)
-          ? (c: Element) => c.tagName === k.tagName && c.classList.contains(cls)
-          : (c: Element) => c.tagName === k.tagName && (c.getAttribute("class") ?? "") === (k.getAttribute("class") ?? "");
         const i = nth.get(name) ?? 0;
         nth.set(name, i + 1);
-        return outermost(all.filter(matches), f)[i] ?? null;
+        return outermost(all.filter((c) => sameElement(k, c)), within)[i] ?? null;
       });
     };
 
-    const ignore = (e: Element, f: Element | null): void => {
-      const name = nameOf(e)!;
-      const kept = outermost(Array.from(e.querySelectorAll(`[${attr}]`)).filter(isOwnedBlock), e);
-      const keptFrontend = f ? counterpartsIn(f, kept) : kept.map(() => null);
-      const eMarker = marker(name);
-      const fMarker = marker(name);
-      kept.forEach((k, i) => {
-        const fk = keptFrontend[i];
-        walk(k, fk);
-        eMarker.append(k);
-        if (fk) fMarker.append(fk);
+    // A run of editor nodes between two paired nodes, and the frontend nodes
+    // between their counterparts. The frontend has no block boundaries, and
+    // a block may save no wrapper (core/freeform, core/html) or several
+    // elements, so the frontend gap as a whole is the ignored blocks' output.
+    const ignoreRun = (run: ChildNode[], gap: ChildNode[], f: Element | null): void => {
+      const blocks = run.filter(isIgnoredBlock);
+      if (blocks.length === 0) return;
+      for (const n of [...run, ...gap]) if (isBlank(n)) n.remove();
+      const gapNodes = gap.filter((n) => !isBlank(n));
+      const fMarkers = gapNodes.length > 0 ? blocks.map((b) => marker(nameOf(b)!)) : null;
+      if (fMarkers) gapNodes[0].before(...fMarkers);
+      const kept = blocks.map((b) => outermost(Array.from(b.querySelectorAll(`[${attr}]`)).filter(isOwnedBlock), b));
+      const keptFrontend = counterpartsIn(gapNodes.filter(isElement), f, kept.flat());
+      // Before the kept counterparts move into the markers, since a block
+      // with no wrapper can make one of them a gap node itself.
+      for (const n of gapNodes) n.remove();
+      let next = 0;
+      blocks.forEach((b, bi) => {
+        const name = nameOf(b)!;
+        const eMarker = marker(name);
+        for (const k of kept[bi]) {
+          const fk = keptFrontend[next++];
+          walk(k, fk);
+          eMarker.append(k);
+          if (fk && fMarkers) fMarkers[bi].append(fk);
+        }
+        b.replaceWith(eMarker);
+        counts.set(name, (counts.get(name) ?? 0) + 1);
       });
-      e.replaceWith(eMarker);
-      f?.replaceWith(fMarker);
-      counts.set(name, (counts.get(name) ?? 0) + 1);
     };
 
     const walk = (e: Element, f: Element | null): void => {
-      const fKids = f ? Array.from(f.children) : [];
-      Array.from(e.children).forEach((ek, i) => {
-        const fk = fKids[i]?.tagName === ek.tagName ? fKids[i] : null;
-        if (nameOf(ek) !== null && !isOwnedBlock(ek)) ignore(ek, fk);
-        else walk(ek, fk);
-      });
+      const eNodes = Array.from(e.childNodes);
+      const fNodes = f ? Array.from(f.childNodes) : [];
+      const anchors = eNodes.filter((n) => !isIgnoredBlock(n) && !isBlank(n));
+      const pairs = align(anchors, fNodes.filter((n) => !isBlank(n)));
+      let run: ChildNode[] = [];
+      let fFrom = 0;
+      for (const n of eNodes) {
+        const fn = pairs.get(n);
+        if (fn) {
+          const fTo = fNodes.indexOf(fn);
+          ignoreRun(run, fNodes.slice(fFrom, fTo), f);
+          run = [];
+          fFrom = fTo + 1;
+        } else {
+          run.push(n);
+        }
+        if (isElement(n) && !isIgnoredBlock(n)) walk(n, fn && isElement(fn) ? fn : null);
+      }
+      ignoreRun(run, fNodes.slice(fFrom), f);
     };
     walk(editorRoot, frontendRoot?.tagName === editorRoot.tagName ? frontendRoot : null);
 

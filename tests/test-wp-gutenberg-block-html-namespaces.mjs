@@ -13,6 +13,12 @@
  *      without its default class pairs by its class list.
  *   5. An ignored block the frontend doesn't have still shows a difference.
  *   6. No frontend: the editor side still gets its markers.
+ *   7. Blocks that save no wrapper (core/freeform with one or several
+ *      elements, or only text) match their frontend output, and the
+ *      blocks after them still pair.
+ *   8. A kept block inside an ignored block with no wrapper (core/block)
+ *      is compared.
+ *   9. An extra frontend element between two kept blocks still shows.
  *
  * Usage: node tests/test-wp-gutenberg-block-html-namespaces.mjs
  */
@@ -109,6 +115,53 @@ try {
     const editor = block("acme/text", "wp-block-acme-text", block("core/paragraph", "", "Hi", "p"));
     const r = await run(page, editor, null);
     assert(r.frontend === null && r.editor === `<div class="wp-block-acme-text"><ignored-block name="core/paragraph"></ignored-block></div>`, "editor has the marker", r.editor);
+  }
+
+  console.log("\n7. Blocks that save no wrapper");
+  {
+    const freeform = (content) => block("core/freeform", "", content);
+    const card = block("acme/card", "wp-block-acme-card", "A");
+    const cases = [
+      ["one element", freeform("<p>One</p>") + card,
+        `<p>One</p><div class="wp-block-acme-card">A</div>`,
+        `<ignored-block name="core/freeform"></ignored-block><div class="wp-block-acme-card">A</div>`],
+      ["several elements, then an ignored heading", freeform("<p>One</p><p>Two</p>") + block("core/heading", "wp-block-heading", "H", "h2") + card,
+        `<p>One</p><p>Two</p><h2 class="wp-block-heading">H</h2><div class="wp-block-acme-card">A</div>`,
+        `<ignored-block name="core/freeform"></ignored-block><ignored-block name="core/heading"></ignored-block><div class="wp-block-acme-card">A</div>`],
+      ["only text, then an ignored paragraph", freeform("Plain text") + block("core/paragraph", "", "Hi", "p") + card,
+        `Plain text<p>Hi</p><div class="wp-block-acme-card">A</div>`,
+        `<ignored-block name="core/freeform"></ignored-block><ignored-block name="core/paragraph"></ignored-block><div class="wp-block-acme-card">A</div>`],
+      ["a div, before a kept div", freeform("<div>Box</div>") + card,
+        `<div>Box</div><div class="wp-block-acme-card">A</div>`,
+        `<ignored-block name="core/freeform"></ignored-block><div class="wp-block-acme-card">A</div>`],
+    ];
+    for (const [label, inner, frontendInner, expectedInner] of cases) {
+      const r = await run(page, block("acme/text", "wp-block-acme-text", inner), `<div class="wp-block-acme-text">${frontendInner}</div>`);
+      const expected = `<div class="wp-block-acme-text">${expectedInner}</div>`;
+      assert(r.editor === expected && r.frontend === expected, label, show(r));
+    }
+  }
+
+  console.log("\n8. Kept block inside an ignored block with no wrapper");
+  {
+    const cardFor = (text) => block("acme/card", "wp-block-acme-card", text);
+    const editorFor = (text) => block("acme/text", "wp-block-acme-text",
+      block("core/block", "wp-block-block", cardFor(text) + block("core/paragraph", "", "Hi", "p")));
+    const frontend = `<div class="wp-block-acme-text"><div class="wp-block-acme-card">A</div><p>Hi</p></div>`;
+    const r = await run(page, editorFor("A"), frontend);
+    const expected = `<div class="wp-block-acme-text"><ignored-block name="core/block"><div class="wp-block-acme-card">A</div></ignored-block></div>`;
+    assert(r.editor === expected && r.frontend === expected, "card kept on both sides", show(r));
+    const r2 = await run(page, editorFor("B"), frontend);
+    assert(r2.editor !== r2.frontend && r2.editor.includes(">B<") && r2.frontend.includes(">A<"), "a difference in the card shows", show(r2));
+  }
+
+  console.log("\n9. Extra frontend element between kept blocks");
+  {
+    const editor = block("acme/text", "wp-block-acme-text",
+      block("acme/card", "wp-block-acme-card", "A") + block("acme/card", "wp-block-acme-card", "B"));
+    const r = await run(page, editor,
+      `<div class="wp-block-acme-text"><div class="wp-block-acme-card">A</div><span>extra</span><div class="wp-block-acme-card">B</div></div>`);
+    assert(r.editor !== r.frontend && r.frontend.includes("<span>extra</span>"), "the extra element shows", show(r));
   }
 } finally {
   await browser.close();
