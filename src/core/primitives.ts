@@ -247,7 +247,7 @@ function buildPrimitives(): Record<string, PrimitiveDef> {
       schema: {
         browser: z.enum(["chromium", "firefox", "webkit"]).optional().describe('Default "chromium"'),
         viewport: viewportSchema.optional().describe(
-          `Page size of the session's tabs (default ${DEFAULT_VIEWPORT.width}x${DEFAULT_VIEWPORT.height}). With attach_cdp the window keeps its own size and the tabs emulate this one`,
+          `Page size of the session's tabs (default ${DEFAULT_VIEWPORT.width}x${DEFAULT_VIEWPORT.height}). With attach_cdp the default is the browser window's own size (viewport is null in results), and passing one changes only the page size: the window, screen and pixel ratio stay the device's`,
         ),
         url: z.string().optional().describe("Initial URL"),
         user_agent: z.string().optional(),

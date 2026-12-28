@@ -1,4 +1,5 @@
 import type { Page } from "playwright";
+import { screenshotPng } from "./device-page.js";
 import { locate } from "./frames.js";
 import { settleElementForCapture, settlePageForCapture, formatSettleWarning } from "./settle-element.js";
 
@@ -88,7 +89,7 @@ export async function captureArea(page: Page, area: CaptureArea): Promise<Captur
     const settle = await settlePageForCapture(page, { scrollThrough: true });
     const settle_warning = settle.settled ? undefined : formatSettleWarning(settle, "The page");
     if (area.full_page) {
-      const png = await page.screenshot({ type: "png", fullPage: true });
+      const png = await screenshotPng(page, { fullPage: true });
       const size = pngSize(png);
       return { png, ...size, origin: { x: 0, y: 0 }, kind: "full_page", settle_warning };
     }
@@ -103,13 +104,13 @@ export async function captureArea(page: Page, area: CaptureArea): Promise<Captur
     if (right <= x || bottom <= y) {
       throw new Error(`The clip is empty: x ${x} to ${right}, y ${y} to ${bottom} (the page is ${doc.width}x${doc.height}).`);
     }
-    const png = await page.screenshot({ type: "png", fullPage: true, clip: { x, y, width: right - x, height: bottom - y } });
+    const png = await screenshotPng(page, { fullPage: true, clip: { x, y, width: right - x, height: bottom - y } });
     return { png, ...pngSize(png), origin: { x, y }, kind: "clip", settle_warning };
   }
 
   const settle = await settlePageForCapture(page, { scrollThrough: false });
   const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
-  const png = await page.screenshot({ type: "png" });
+  const png = await screenshotPng(page);
   return {
     png,
     ...pngSize(png),
@@ -188,14 +189,14 @@ async function captureElementArea(page: Page, selector: string, pad: Sides): Pro
 
   if (inView(m)) {
     const clip = { x: m.left, y: m.top, width: m.right - m.left, height: m.bottom - m.top };
-    const png = await page.screenshot({ type: "png", clip });
+    const png = await screenshotPng(page, { clip });
     return { png, ...pngSize(png), origin: { x: m.left + m.view.scrollX, y: m.top + m.view.scrollY }, ...common };
   }
   // Larger than the window: a full-page clip, which in Chromium resizes the window for the capture.
   const x = Math.max(0, m.left + m.view.scrollX);
   const y = Math.max(0, m.top + m.view.scrollY);
   const clip = { x, y, width: m.right + m.view.scrollX - x, height: m.bottom + m.view.scrollY - y };
-  const png = await page.screenshot({ type: "png", fullPage: true, clip });
+  const png = await screenshotPng(page, { fullPage: true, clip });
   return { png, ...pngSize(png), origin: { x, y }, ...common };
 }
 

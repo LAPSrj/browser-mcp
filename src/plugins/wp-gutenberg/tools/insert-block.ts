@@ -6,6 +6,7 @@ import { navigateToEditor, waitForBlockType, checkEditorError, settleEditorForCa
 import { insertBlock, getBlocks, getBlockInfoById, getPostContentClientId, isBlockRegistered, savePost } from "../utils/wp-data.js";
 import { withGutenbergTarget, type GutenbergTargetParams } from "../utils/session.js";
 import { saveFile, generateFilename } from "../../../utils/file.js";
+import { screenshotPng } from "../../../utils/device-page.js";
 import { createPreviewBuffer } from "../../../utils/resize.js";
 import { err, json, withNotes, type ToolResult } from "../../../utils/result.js";
 
@@ -80,7 +81,7 @@ export function createInsertBlockHandler(sites: WpSites, defaultOutputDir: strin
           let screenshotPaths: { screenshot: string; screenshot_preview: string } | undefined;
           if (screenshot) {
             notes.push(...(await settleEditorForCapture(page)));
-            const png = await page.screenshot({ type: "png" });
+            const png = await screenshotPng(page);
             const filename = generateFilename({ prefix: "gutenberg-insert", browser: "chromium", extension: "png" });
             screenshotPaths = {
               screenshot: await saveFile(path.join(output_dir, filename), png),

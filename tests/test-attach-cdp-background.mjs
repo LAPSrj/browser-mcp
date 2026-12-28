@@ -14,6 +14,7 @@
 
 import { sessionManager } from "../dist/core/sessions.js";
 import { setBrowserWindows } from "../dist/utils/cdp-relay.js";
+import { captureArea, pngSize } from "../dist/utils/capture.js";
 import { windowsSystemBinary } from "../dist/utils/wsl.js";
 import { execFileSync } from "node:child_process";
 import { requireWindows, requireChromium } from "./_helpers.mjs";
@@ -168,17 +169,20 @@ try {
   checkHidden(s1, "after open");
 
   const page = sessionManager.getPage(id);
-  const inner = await page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
-  check(inner.w === 1440 && inner.h === 900, "the tab's page area is the session's 1440x900, whatever the window size", JSON.stringify(inner));
-  // The tab emulates its page size, which also changes what screen.* reports,
-  // so read the window from the browser and the work area in a tab the
-  // session doesn't own (no emulation).
+  // What the session's tab reports must match a tab browser-mcp doesn't touch.
+  const readSizes = () => ({ iw: innerWidth, ih: innerHeight, ow: outerWidth, oh: outerHeight, sw: screen.width, sh: screen.height, dpr: devicePixelRatio });
+  const own = await page.evaluate(readSizes);
   const cdp = await page.context().newCDPSession(page);
   const { bounds } = await cdp.send("Browser.getWindowForTarget");
   await cdp.detach();
   const probe = await page.context().newPage();
   const area = await probe.evaluate(() => ({ ax: screen.availLeft, ay: screen.availTop, aw: screen.availWidth, ah: screen.availHeight }));
+  const untouched = await probe.evaluate(readSizes);
   await probe.close();
+  check(JSON.stringify(own) === JSON.stringify(untouched), "without viewport the tab reports the window's real sizes", `${JSON.stringify(own)} vs ${JSON.stringify(untouched)}`);
+  check(own.ow <= own.sw && own.oh <= own.sh && own.iw <= own.ow && own.ih < own.oh, "page fits the window and the window fits the screen", JSON.stringify(own));
+  check(session.viewport === null && session.tabs[0].viewport === null, "open_session reports viewport null", JSON.stringify(session));
+  console.log(`  sizes: ${JSON.stringify(own)}`);
   const size = { x: bounds.left, y: bounds.top, w: bounds.width, h: bounds.height, ...area };
   const sized = Math.abs(size.x - size.ax) <= 2 && Math.abs(size.y - size.ay) <= 2 &&
     Math.abs(size.w - size.aw) <= 2 && Math.abs(size.h - size.ah) <= 2;
@@ -221,6 +225,12 @@ try {
     );
     bgTabs.push({ page: sessionManager.getPage(id, t.tab_id), color });
   }
+  const bgSizes = await bgTabs[0].page.evaluate(readSizes);
+  check(bgSizes.iw === own.iw || bgSizes.iw < own.iw && bgSizes.iw > own.iw - 30, "a background tab has the window's size too", JSON.stringify(bgSizes));
+  const vpShot = pngSize(await captureArea(bgTabs[0].page, {}).then((c) => c.png));
+  check(vpShot.width === bgSizes.iw && vpShot.height === bgSizes.ih, "a window capture has one pixel per CSS px", `${JSON.stringify(vpShot)} vs ${JSON.stringify(bgSizes)}`);
+  const elShot = await captureArea(bgTabs[0].page, { selector: "#el" });
+  check(elShot.height === 200, "an element capture has one pixel per CSS px", `${elShot.width}x${elShot.height}`);
   const s3 = windowState(tag);
   check(s3.windows.length === 1, "all tabs are in one window", JSON.stringify(s3));
   checkHidden(s3, "after opening more tabs");
@@ -243,6 +253,22 @@ try {
     }
   }
   check(!windowState(tag).fgIsOurs, "browser does not have focus (after background-tab screenshots)");
+
+  console.log("\n=== viewport overrides the window's size ===");
+  const extra = await sessionManager.addTab(id, undefined, "data:text/html,<h1>sized</h1>");
+  await sessionManager.setViewport(id, extra.tab_id, { width: 800, height: 600 });
+  const extraPage = sessionManager.getPage(id, extra.tab_id);
+  const sizedNow = await extraPage.evaluate(readSizes);
+  check(sizedNow.iw === 800 && sizedNow.ih === 600, "viewport with tab_id resizes that tab", JSON.stringify(sizedNow));
+  check(["ow", "oh", "sw", "sh", "dpr"].every((k) => sizedNow[k] === own[k]), "viewport leaves the window, screen and pixel ratio alone", JSON.stringify(sizedNow));
+  const sizedShot = await captureArea(extraPage, {});
+  check(sizedShot.width === 800 && sizedShot.height === 600, "a capture of a resized tab has that size", `${sizedShot.width}x${sizedShot.height}`);
+  await extraPage.goto("https://example.com/");
+  check((await extraPage.evaluate(readSizes)).iw === 800, "the size survives a navigation to another site");
+  check((await page.evaluate(readSizes)).iw === own.iw, "the other tab keeps the window's size");
+  const listed = sessionManager.describe(id);
+  check(listed.viewport === null && listed.tabs.find((t) => t.tab_id === extra.tab_id).viewport.width === 800, "list_sessions reports only the override", JSON.stringify(listed.tabs));
+  await extraPage.close();
 
   console.log("\n=== set_window show / hide ===");
   // Make a background tab the session's active tab: show must put it in front.
@@ -284,7 +310,9 @@ try {
   const tabCount = () => sessionManager.get(id).context.pages().length;
   const tabsBefore = tabCount();
   // Default restore_previous_tabs (false): it must still leave the first session's tabs open.
-  const second = await sessionManager.open({ attach_cdp: handle.endpoint });
+  const second = await sessionManager.open({ attach_cdp: handle.endpoint, viewport: { width: 1000, height: 700 } });
+  const secondSize = await sessionManager.getPage(second.session_id).evaluate(readSizes);
+  check(secondSize.iw === 1000 && secondSize.ih === 700 && second.viewport?.width === 1000, "open_session viewport overrides the window's size", JSON.stringify(secondSize));
   check(sessionManager.get(second.session_id).windowPid === handle.browserPid, "CDP reports the same browser process", `${sessionManager.get(second.session_id).windowPid} vs ${handle.browserPid}`);
   check(firstTabs.every((p) => !p.isClosed()), "the first session's tabs are still open", `${firstTabs.filter((p) => p.isClosed()).length} of ${firstTabs.length} closed`);
   await new Promise((r) => setTimeout(r, 500));

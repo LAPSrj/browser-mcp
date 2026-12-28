@@ -127,7 +127,7 @@ fields:
 | `url` | Without `session_id` or `tab_id`: open a one-shot browser at this URL. With one: navigate that tab here first (the result notes where it went). |
 | `session_id` | Use this session's active tab. |
 | `tab_id` | Use this tab. Tab ids are unique across all sessions of a server, so `tab_id` works alone. Tab ids look like `tab7`; read the first tab's from `open_session`'s `active_tab_id`, and any session's from `tabs[]`. |
-| `viewport` | One-shot: the page size (default 1440x900). With `tab_id`: resize that tab. With only `session_id`: resize every tab of the session and the tabs it opens later. The size stays for later calls. |
+| `viewport` | One-shot: the page size (default 1440x900). With `tab_id`: resize that tab. With only `session_id`: resize every tab of the session and the tabs it opens later. The size stays for later calls. `attach_cdp` tabs have the browser window's size until a call sets one. |
 | `actions`, `wait_for_network_idle`, `delay` | Steps to run after the page loads (see [Actions](#actions)), whether to wait for the network to go idle after loading `url` (default true), and extra ms to wait after the actions. |
 | `browser`, `init_script`, `keep_session`, `use_browser_stack`, `browser_stack_*`, `has_touch`, `use` | Only when the call opens a browser. With `session_id` or `tab_id` they are an error that names `open_session`, and nothing runs. |
 
@@ -257,6 +257,13 @@ user's own tabs and other sessions' tabs. Without it, Playwright set light
 / no-preference on every tab for as long as browser-mcp stayed connected.
 The session's own tabs act focused (`document.hasFocus()`, focus events)
 even while the window is hidden, and `emulate_media` changes only them.
+
+**Page size.** The session's tabs have the browser window's own size, and the
+device's screen size and pixel ratio, and `open_session` and `list_sessions`
+report `viewport: null`. Passing `viewport`, to `open_session` or to a later
+call, overrides only the page size; the window, screen and pixel ratio stay
+the device's. Screenshots have one pixel per CSS px in both cases, scaled down
+when the display's scaling is above 100%.
 
 **Translate popup suppression.** Auto-generated temp profiles get
 `--disable-features=Translate,TranslateUI` AND a pre-seeded

@@ -19,6 +19,7 @@ import {
   warmUpFirstFrame,
   type BrowserName,
 } from "../utils/browser.js";
+import { clearPageSize, markDevicePage, overridePageSize } from "../utils/device-page.js";
 import { DEFAULT_VIEWPORT } from "../utils/schemas.js";
 import type { SessionHook } from "../plugins/types.js";
 import { forceKillProfile, otherProcessSessionCount, setBrowserWindows, spawnAttachCdpRelay, type AttachCdpHandle, type WindowResult } from "../utils/cdp-relay.js";
@@ -309,16 +310,6 @@ function logMediaFailure(apply: Promise<void>, page: Page, tabId: string): void 
 
 const STOP_EMULATING_MEDIA = { reducedMotion: null, colorScheme: null, forcedColors: null, contrast: null };
 
-/** Give an attach_cdp tab that stays open its window's own size back (Playwright has no call to stop emulating it). */
-async function stopEmulatingViewport(page: Page): Promise<void> {
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    await cdp.send("Emulation.clearDeviceMetricsOverride");
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
-}
-
 export interface OpenSessionOptions extends MediaSettings {
   browser?: BrowserName;
   viewport?: { width: number; height: number };
@@ -450,14 +441,15 @@ export interface TabInfo {
   tab_id: string;
   url: string;
   active: boolean;
-  viewport: Viewport;
+  /** null = the tab has the browser window's own size (attach_cdp without viewport). */
+  viewport: Viewport | null;
 }
 
 export interface SessionInfo {
   session_id: string;
   browser: BrowserName;
-  /** Size of tabs the session opens next; each tab reports its own in tabs[]. */
-  viewport: Viewport;
+  /** Size of tabs the session opens next (null = the browser window's); each tab reports its own in tabs[]. */
+  viewport: Viewport | null;
   record_video: boolean;
   video_dir?: string;
   active_tab_id: string;
@@ -524,10 +516,10 @@ interface Session {
   oneShot: boolean;
   /** Holds a BROWSER_MCP_MAX_BROWSERS slot, released on close. */
   holdsSlot: boolean;
-  /** Size new tabs get. */
-  viewport: Viewport;
+  /** Size new tabs get. null = the browser window's own size, with nothing emulated. */
+  viewport: Viewport | null;
   /** Each tab's size, set when it opens and by setViewport. */
-  tabViewports: Map<string, Viewport>;
+  tabViewports: Map<string, Viewport | null>;
   server?: BrowserServer;
   browser: Browser;
   context: BrowserContext;
@@ -576,7 +568,6 @@ interface Session {
   openFields: OpenSessionOptions;
   /** Launch-time options captured for close_session with save, replayed verbatim into open() for open_session with snapshot. */
   pauseFields: {
-    viewport: { width: number; height: number };
     user_agent?: string;
     locale?: string;
     timezone?: string;
@@ -697,7 +688,7 @@ class SessionManager {
       );
     }
     const id = randomUUID();
-    const viewport = opts.viewport ?? DEFAULT_VIEWPORT;
+    const viewport = opts.viewport ?? (opts.attach_cdp ? null : DEFAULT_VIEWPORT);
     const media = setMedia(opts);
 
     // Video-enabled sessions are deliberately short-lived — video files get
@@ -953,8 +944,8 @@ class SessionManager {
     const tabId = this.newTabId();
     if (opts.attach_cdp) {
       await emulateFocus(page, tabId);
-      // The window keeps its size; the tab emulates the session's page size.
-      await page.setViewportSize(viewport);
+      // The window keeps its size; only a tab with a viewport emulates another.
+      if (viewport) await overridePageSize(page, viewport);
     }
     const pageInitScripts: Disposable[] = [];
     try {
@@ -1045,7 +1036,6 @@ class SessionManager {
         use_browser_stack: opts.use_browser_stack,
       },
       pauseFields: {
-        viewport,
         user_agent: opts.user_agent,
         locale: opts.locale,
         timezone: opts.timezone,
@@ -1147,7 +1137,10 @@ class SessionManager {
    */
   private attachPageLifecycle(session: Session, page: Page, tabId: string): void {
     setHumanBehavior(page, session.humanBehavior);
-    if (session.isAttachCdp) void emulateFocus(page, tabId);
+    if (session.isAttachCdp) {
+      markDevicePage(page);
+      void emulateFocus(page, tabId);
+    }
     session.downloads.watchPage(page);
     watchPrompts(session.prompts, page, tabId);
     // Windows attach_cdp tabs share one hidden window, so all but one are
@@ -1333,7 +1326,7 @@ class SessionManager {
       if (!page) throw new Error(this.missingTabMessage(tid));
       const current = s.tabViewports.get(tid);
       if (current && current.width === viewport.width && current.height === viewport.height) continue;
-      await page.setViewportSize(viewport);
+      await (s.isAttachCdp ? overridePageSize(page, viewport) : page.setViewportSize(viewport));
       s.tabViewports.set(tid, viewport);
       changed.push(tid);
     }
@@ -1344,6 +1337,8 @@ class SessionManager {
   /** Give a tab the session's page size when it opens. */
   private async sizeNewTab(s: Session, tid: string, page: Page): Promise<void> {
     s.tabViewports.set(tid, s.viewport);
+    if (!s.viewport) return;
+    if (s.isAttachCdp) return overridePageSize(page, s.viewport);
     const own = page.viewportSize();
     if (own && own.width === s.viewport.width && own.height === s.viewport.height) return;
     await page.setViewportSize(s.viewport);
@@ -1390,7 +1385,7 @@ class SessionManager {
         tab_id: tid,
         url: p?.url() ?? "about:blank",
         active: tid === s.activeTabId,
-        viewport: s.tabViewports.get(tid) ?? s.viewport,
+        viewport: s.tabViewports.get(tid) ?? null,
       };
     });
     const expires = Math.min(
@@ -1714,7 +1709,7 @@ class SessionManager {
       storage_state: storageState,
       url,
       // The snapshot reopens the active tab, so it keeps that tab's size.
-      viewport: s.tabViewports.get(s.activeTabId) ?? s.viewport,
+      viewport: s.tabViewports.get(s.activeTabId) ?? s.viewport ?? DEFAULT_VIEWPORT,
       user_agent: s.pauseFields.user_agent,
       locale: s.pauseFields.locale,
       timezone: s.pauseFields.timezone,
@@ -2096,7 +2091,7 @@ class SessionManager {
       if (Object.keys(s.media).length > 0) {
         await Promise.all(openPages.map((p) => p.emulateMedia(STOP_EMULATING_MEDIA).catch(() => {})));
       }
-      await Promise.all(openPages.map((p) => stopEmulatingViewport(p).catch(() => {})));
+      await Promise.all(openPages.map((p) => clearPageSize(p).catch(() => {})));
       await Promise.all(s.pageInitScripts.map((d) => d.dispose().catch(() => {})));
       const owned = [...s.ownedPages].filter((p) => !p.isClosed());
       if (owned.length > 0 && s.context.pages().some((p) => !s.ownedPages.has(p))) {

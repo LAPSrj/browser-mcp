@@ -14,6 +14,7 @@ import { navigateTo } from "../../../utils/navigate.js";
 import { captureArea } from "../../../utils/capture.js";
 import { resolveLocator } from "../../../utils/locator.js";
 import { saveFile, generateFilename } from "../../../utils/file.js";
+import { screenshotPng } from "../../../utils/device-page.js";
 import { createPreviewBuffer } from "../../../utils/resize.js";
 import { err, json, withNotes, type ToolResult } from "../../../utils/result.js";
 
@@ -79,7 +80,7 @@ export function createCheckBlockHandler(sites: WpSites, defaultOutputDir: string
         results.block_attributes = inserted?.attributes;
 
         notes.push(...(await settleEditorForCapture(page)));
-        const editorPng = await page.screenshot({ type: "png" });
+        const editorPng = await screenshotPng(page);
         const editorFilename = generateFilename({ prefix: "gutenberg-check-editor", browser: "chromium", extension: "png" });
         results.editor_screenshot = await saveFile(path.join(output_dir, editorFilename), editorPng);
         results.editor_screenshot_preview = await saveFile(

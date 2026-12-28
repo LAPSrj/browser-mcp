@@ -1,4 +1,5 @@
 import type { Locator } from "playwright";
+import { screenshotPng } from "./device-page.js";
 
 /**
  * Screenshot an element with each edge rounded to the nearest CSS pixel, where
@@ -24,11 +25,11 @@ export async function captureElement(
 
   if (left >= 0 && top >= 0 && right <= view.width && bottom <= view.height) {
     const rect = { x: left, y: top, width: right - left, height: bottom - top };
-    return { png: await page.screenshot({ type: "png", clip: rect }), rect };
+    return { png: await screenshotPng(page, { clip: rect }), rect };
   }
   const x = Math.max(0, left + view.scrollX);
   const y = Math.max(0, top + view.scrollY);
   const clip = { x, y, width: right + view.scrollX - x, height: bottom + view.scrollY - y };
-  const png = await page.screenshot({ type: "png", fullPage: true, clip });
+  const png = await screenshotPng(page, { fullPage: true, clip });
   return { png, rect: { ...clip, x: x - view.scrollX, y: y - view.scrollY } };
 }

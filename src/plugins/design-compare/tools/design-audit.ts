@@ -235,7 +235,7 @@ export async function designAuditTool(params: DesignAuditParams): Promise<ToolRe
     const base = {
       url: page.url(),
       ...(target.one_shot ? {} : { session_id: target.session_id, tab_id: target.tab_id }),
-      viewport: page.viewportSize(),
+      viewport: page.viewportSize() ?? (await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))),
       tolerance,
       summary: {
         ...checks.summary,

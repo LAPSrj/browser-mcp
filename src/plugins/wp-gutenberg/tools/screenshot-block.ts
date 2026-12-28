@@ -23,6 +23,7 @@ import { applyMask, computeMaskCoverage, type MaskRegion } from "../../../utils/
 import { annotateClusters } from "../../../utils/cluster-dom-hints.js";
 import { diffImages, diffResultFields, diffAreas, saveDiffImage, type DiffSettings } from "../../../utils/diff.js";
 import { saveFile, generateFilename } from "../../../utils/file.js";
+import { screenshotPng } from "../../../utils/device-page.js";
 import { createPreviewBuffer } from "../../../utils/resize.js";
 import { err, json, withNotes, type ToolResult } from "../../../utils/result.js";
 
@@ -140,7 +141,7 @@ export function createScreenshotBlockHandler(sites: WpSites, defaultOutputDir: s
           area = "block";
         } catch (e) {
           notes.push(...(await settleEditorForCapture(page)));
-          png = await page.screenshot({ type: "png" });
+          png = await screenshotPng(page);
           area = "window";
           notes.push(`Couldn't capture the block in the editor (${(e as Error).message.split("\n")[0]}), so the editor window was captured instead.`);
         }
