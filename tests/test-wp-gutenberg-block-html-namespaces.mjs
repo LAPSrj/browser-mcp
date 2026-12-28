@@ -19,6 +19,11 @@
  *   8. A kept block inside an ignored block with no wrapper (core/block)
  *      is compared.
  *   9. An extra frontend element between two kept blocks still shows.
+ *  10. A plain wrapper with a class a theme script adds on the frontend
+ *      still pairs, so the core blocks inside it match, and the added
+ *      class shows.
+ *  11. Of two frontend elements with the same tag, a plain element pairs
+ *      with the one that shares its classes.
  *
  * Usage: node tests/test-wp-gutenberg-block-html-namespaces.mjs
  */
@@ -162,6 +167,38 @@ try {
     const r = await run(page, editor,
       `<div class="wp-block-acme-text"><div class="wp-block-acme-card">A</div><span>extra</span><div class="wp-block-acme-card">B</div></div>`);
     assert(r.editor !== r.frontend && r.frontend.includes("<span>extra</span>"), "the extra element shows", show(r));
+  }
+
+  console.log("\n10. Plain wrapper with a class added on the frontend");
+  {
+    const panelFor = (inner) => block("acme/tabs", "wp-block-acme-tabs",
+      `<div class="panels"><div class="panels-content">` +
+      block("acme/tab", "wp-block-acme-tab", `<div class="tab-content" role="tabpanel">${inner}</div>`) +
+      `</div></div>`, "section");
+    const frontendFor = (inner, contentAttrs) =>
+      `<section class="wp-block-acme-tabs"><div class="panels"><div ${contentAttrs}>` +
+      `<div class="wp-block-acme-tab"><div class="tab-content" role="tabpanel">${inner}</div></div></div></div></section>`;
+    const cases = [
+      ["core/heading", block("core/heading", "wp-block-heading", "Roles", "h3"), `<h3 class="wp-block-heading">Roles</h3>`],
+      ["core/list", `<ul data-block="L2" data-type="core/list" class="wp-block wp-block-list">${listItem("One")}</ul>`, `<ul class="wp-block-list"><li>One</li></ul>`],
+      ["core/freeform", block("core/freeform", "", "<p>Close in March.</p>"), `<p>Close in March.</p>`],
+    ];
+    for (const [name, editorInner, frontendInner] of cases) {
+      const r = await run(page, panelFor(editorInner), frontendFor(frontendInner, `class="panels-content is-visible" data-animate="fade-up"`));
+      const marker = `<ignored-block name="${name}"></ignored-block>`;
+      assert(r.editor.includes(marker) && r.frontend.includes(marker), `${name} has the marker on both sides`, show(r));
+      const plain = await run(page, panelFor(editorInner), frontendFor(frontendInner, `class="panels-content"`));
+      assert(plain.editor === plain.frontend, `${name} matches when the wrapper matches`, show(plain));
+    }
+  }
+
+  console.log("\n11. Choosing between frontend elements with the same tag");
+  {
+    const editor = block("acme/text", "wp-block-acme-text",
+      block("core/freeform", "", "<div>Box</div>") + `<div class="note">N</div>`);
+    const r = await run(page, editor, `<div class="wp-block-acme-text"><div>Box</div><div class="note">N</div></div>`);
+    const expected = `<div class="wp-block-acme-text"><ignored-block name="core/freeform"></ignored-block><div class="note">N</div></div>`;
+    assert(r.editor === expected && r.frontend === expected, "the note pairs with the note", show(r));
   }
 } finally {
   await browser.close();

@@ -500,8 +500,10 @@ export interface IgnoredBlockCount {
  * as usual. The frontend has no block markers, and a block can save no
  * wrapper or several elements, so each element's children are aligned with
  * their frontend counterparts' children, matching every node that isn't an
- * ignored block (same tag and default class wp-block-…, else same tag and
- * class list, or the same text). The frontend nodes between two matched
+ * ignored block: a kept block by tag and default class wp-block-… (else
+ * class list), any other element by tag, with shared classes and the same
+ * text choosing between candidates, and text by the same text. The frontend
+ * nodes between two matched
  * nodes are the output of the ignored blocks between them in the editor. A
  * kept inner block's counterpart is the matching element in that output,
  * counted in order per name. When that output is empty, only the editor gets
@@ -548,40 +550,56 @@ export async function ignoreOtherNamespaces(
       `wp-block-${name.replace(/^core\//, "").replace("/", "-")}`;
     const classSet = (el: Element): string =>
       Array.from(el.classList).sort().join(" ");
+    const classOverlap = (e: Element, f: Element): number => {
+      const union = new Set([...Array.from(e.classList), ...Array.from(f.classList)]);
+      if (union.size === 0) return 1;
+      return Array.from(e.classList).filter((c) => f.classList.contains(c)).length / union.size;
+    };
     const isElement = (n: Node): n is Element => n.nodeType === Node.ELEMENT_NODE;
     const isBlank = (n: Node): boolean =>
       n.nodeType === Node.TEXT_NODE && !(n.textContent ?? "").trim();
     const isIgnoredBlock = (n: Node): n is Element =>
       isElement(n) && nameOf(n) !== null && !isOwnedBlock(n);
 
-    // A kept block matches by its default class when it has one; any other
-    // element matches by its class list.
-    const sameElement = (e: Element, f: Element): boolean => {
+    // A kept block matches by its default class when it has one, else by its
+    // class list.
+    const sameKeptBlock = (e: Element, f: Element): boolean => {
       if (e.tagName !== f.tagName) return false;
-      const name = nameOf(e);
-      const cls = name === null ? null : defaultClass(name);
-      return cls !== null && e.classList.contains(cls)
-        ? f.classList.contains(cls)
-        : classSet(e) === classSet(f);
+      const cls = defaultClass(nameOf(e)!);
+      return e.classList.contains(cls) ? f.classList.contains(cls) : classSet(e) === classSet(f);
     };
-    const sameNode = (e: Node, f: Node): boolean =>
-      isElement(e)
-        ? isElement(f) && sameElement(e, f)
-        : e.nodeType === Node.TEXT_NODE && f.nodeType === Node.TEXT_NODE && e.textContent === f.textContent;
 
-    // Longest common subsequence, so a missing or extra node on one side
-    // doesn't shift the pairing of the nodes after it.
+    // How well a frontend node fits as an editor node's counterpart, 0 when
+    // it can't be one. A kept block needs sameKeptBlock(). Any other element
+    // needs only the same tag, since its attributes are what the comparison
+    // reports (a theme script may add a class on the frontend), and shared
+    // classes and the same text pick between candidates. Text needs the same
+    // text.
+    const fit = (e: ChildNode, f: ChildNode): number => {
+      if (!isElement(e)) {
+        return e.nodeType === Node.TEXT_NODE && f.nodeType === Node.TEXT_NODE && e.textContent === f.textContent ? 3 : 0;
+      }
+      if (!isElement(f) || e.tagName !== f.tagName) return 0;
+      const sameText = e.textContent === f.textContent ? 1 : 0;
+      if (nameOf(e) !== null) return sameKeptBlock(e, f) ? 3 + sameText : 0;
+      return 1 + classOverlap(e, f) + sameText;
+    };
+
+    // Maximum-weight alignment that keeps order, so a missing or extra node
+    // on one side doesn't shift the pairing of the nodes after it.
     const align = (es: ChildNode[], fs: ChildNode[]): Map<ChildNode, ChildNode> => {
-      const len = Array.from({ length: es.length + 1 }, () => new Array<number>(fs.length + 1).fill(0));
+      const w = es.map((e) => fs.map((f) => fit(e, f)));
+      const best = Array.from({ length: es.length + 1 }, () => new Array<number>(fs.length + 1).fill(0));
       for (let i = es.length - 1; i >= 0; i--) {
         for (let j = fs.length - 1; j >= 0; j--) {
-          len[i][j] = sameNode(es[i], fs[j]) ? len[i + 1][j + 1] + 1 : Math.max(len[i + 1][j], len[i][j + 1]);
+          const take = w[i][j] > 0 ? w[i][j] + best[i + 1][j + 1] : 0;
+          best[i][j] = Math.max(take, best[i + 1][j], best[i][j + 1]);
         }
       }
       const pairs = new Map<ChildNode, ChildNode>();
       for (let i = 0, j = 0; i < es.length && j < fs.length;) {
-        if (sameNode(es[i], fs[j])) pairs.set(es[i++], fs[j++]);
-        else if (len[i + 1][j] >= len[i][j + 1]) i++;
+        if (w[i][j] > 0 && best[i][j] === w[i][j] + best[i + 1][j + 1]) pairs.set(es[i++], fs[j++]);
+        else if (best[i + 1][j] >= best[i][j + 1]) i++;
         else j++;
       }
       return pairs;
@@ -594,7 +612,7 @@ export async function ignoreOtherNamespaces(
         const name = nameOf(k)!;
         const i = nth.get(name) ?? 0;
         nth.set(name, i + 1);
-        return outermost(all.filter((c) => sameElement(k, c)), within)[i] ?? null;
+        return outermost(all.filter((c) => sameKeptBlock(k, c)), within)[i] ?? null;
       });
     };
 
