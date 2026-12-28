@@ -228,6 +228,16 @@ try {
   await call("cookies", { action: "set", ...T, cookies: [{ name: "x", value: "1", url: base, http_only: true }] });
   const after = await call("cookies", { action: "get", ...T, url: base });
   check(after.body.some?.((c) => c.name === "x" && c.http_only === true), "cookies set takes http_only", after.body);
+  const partitioned = { name: "p", value: "1", domain: "shop.test", path: "/", secure: true, same_site: "None", partition_key: "https://embedder.test", has_cross_site_ancestor: false };
+  const partitionedNow = async () => (await call("cookies", { action: "get", ...T })).body.filter((c) => c.name === "p");
+  await call("cookies", { action: "set", ...T, cookies: [partitioned] });
+  const stored = await partitionedNow();
+  check(stored.length === 1 && stored[0].partition_key === "https://embedder.test" && stored[0].has_cross_site_ancestor === false && !("partitionKey" in stored[0]), "cookies get returns partition_key and has_cross_site_ancestor", stored);
+  await call("cookies", { action: "set", ...T, cookies: stored.map((c) => ({ ...c, value: "2" })) });
+  const updated = await partitionedNow();
+  check(updated.length === 1 && updated[0].value === "2", "cookies set with a cookie from get updates that partitioned cookie", updated);
+  await call("cookies", { action: "set", ...T, cookies: updated.map((c) => ({ ...c, expires: 1 })) });
+  check((await partitionedNow()).length === 0, "cookies set with a past expires removes a partitioned cookie", await partitionedNow());
   await call("cookies", { action: "clear", ...T });
   check((await call("cookies", { action: "get", ...T })).body.length === 0, "cookies clear");
   const cookieBad = await call("cookies", { action: "clear", ...T, url: base });

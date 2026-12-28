@@ -541,8 +541,10 @@ doesn't take is an error that names the action.
 
 `cookies` takes `action: "get" | "set" | "clear"` with `session_id` (or
 `tab_id`). `get` takes `url` to list only the cookies sent there, `set` takes
-`cookies`, and cookie objects use `http_only` and `same_site`. `set` returns
-`{ session_id, added }` and `clear` `{ session_id, cleared }`.
+`cookies`, and cookie objects use `http_only` and `same_site`. A partitioned
+cookie also has `partition_key` and, in Chromium, `has_cross_site_ancestor`;
+pass both back to `set` to change that cookie, or it adds a separate one.
+`set` returns `{ session_id, added }` and `clear` `{ session_id, cleared }`.
 
 `storage` takes `action: "get" | "set" | "clear"`, `area: "local" | "session"`
 (default `local`), and for `set` a `key` and `value`. Every action returns

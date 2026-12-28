@@ -215,7 +215,12 @@ const snapshotSchema = z.object({
   paused_at: z.string(),
 });
 
-const COOKIE_KEYS: Array<[string, string]> = [["http_only", "httpOnly"], ["same_site", "sameSite"]];
+const COOKIE_KEYS: Array<[string, string]> = [
+  ["http_only", "httpOnly"],
+  ["same_site", "sameSite"],
+  ["partition_key", "partitionKey"],
+  ["has_cross_site_ancestor", "_crHasCrossSiteAncestor"],
+];
 const cookieToPlaywright = (c: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(c).map(([k, v]) => [COOKIE_KEYS.find(([s]) => s === k)?.[1] ?? k, v]));
 const cookieFromPlaywright = (c: object) =>
@@ -981,6 +986,8 @@ function buildPrimitives(): Record<string, PrimitiveDef> {
           http_only: z.boolean().optional(),
           secure: z.boolean().optional(),
           same_site: z.enum(["Strict", "Lax", "None"]).optional(),
+          partition_key: z.string().optional().describe("Partitioned (CHIPS) cookie: the top-level site it's stored under. Pass it as get returned it to change that cookie"),
+          has_cross_site_ancestor: z.boolean().optional().describe("Part of a partitioned cookie's key in Chromium. Default true"),
         })).optional().describe("set: cookies to add"),
       },
       handler: async (p) => {
